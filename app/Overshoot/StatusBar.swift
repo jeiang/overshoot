@@ -11,11 +11,11 @@ struct StatusBar: View {
         let layout = vertical ? AnyLayout(VStackLayout(spacing: 14)) : AnyLayout(HStackLayout(spacing: 14))
         layout {
             Button {
-                model.camera = model.camera == .canonA3400 ? .nikonL11 : .canonA3400
+                model.camera = model.camera.next
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "camera.fill").foregroundStyle(Theme.orange)
-                    Text(model.camera.make.uppercased())
+                    Text(model.camera.badge)
                 }
             }
             .accessibilityLabel("Camera: \(model.camera.displayName). Tap to switch.")

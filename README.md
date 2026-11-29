@@ -1,6 +1,6 @@
 # overshoot
 
-An iPhone camera app that makes photos look like they came from a Canon PowerShot A3400 IS or a 2007 Nikon Coolpix.
+An iPhone camera app that makes photos look like they came from a Canon PowerShot A3400 IS, a 2007 Nikon Coolpix, a Leica M9, a Canon PowerShot G9 or an early camera phone.
 
 ## Build
 
@@ -34,7 +34,7 @@ zig build testflight -Dbuild-number=$(date +%Y%m%d%H%M) -Dasc-key-path=… -Dasc
 | `PROFILE_BASE64` | Base64 of the "Overshoot App Store CI" provisioning profile |
 | `ASC_KEY_P8_BASE64`, `ASC_KEY_ID`, `ASC_ISSUER_ID` | Base64 of the App Store Connect API key (`.p8`), its key ID and issuer ID |
 
-`overshoot-cli render --camera canon|nikon --input <image> --output <jpg>` renders a photo through the core pipeline; `overshoot-cli stats <image>...` prints the tone statistics used for calibration.
+`overshoot-cli render --camera canon|nikon|leica|g9|phone --input <image> --output <jpg>` renders a photo through the core pipeline; `overshoot-cli stats <image>...` prints the tone statistics used for calibration.
 
 To tune against the app's real RAW-derived input, launch a development build with `xcrun devicectl device process launch --device <udid> co.aidanpinard.overshoot -- -dumpcapture` and take photos. Each capture writes `capture-<time>.f16` (linear RGBA f16 staging input), `.args` (the matching render arguments), `.jpg` and `-preview.png` to the app's Documents. Pull them with `xcrun devicectl device copy from --device <udid> --domain-type appDataContainer --domain-identifier co.aidanpinard.overshoot --source Documents/<file> --destination <file>`, then reproduce the photo with `overshoot-cli render --input-f16 capture-<time>.f16 $(cat capture-<time>.args) --output out.jpg`.
 

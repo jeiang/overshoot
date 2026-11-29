@@ -33,7 +33,7 @@ enum CaptureDump {
     static func writeInput(staging: UnsafeMutableRawPointer, width: Int, height: Int, frame: overshoot_frame) -> String? {
         guard isEnabled else { return nil }
         let name = "capture-\(Int(Date().timeIntervalSince1970))"
-        let camera = frame.camera == Camera.canonA3400.rawValue ? "canon" : "nikon"
+        let camera = Camera(rawValue: frame.camera)?.cliName ?? "canon"
         var arguments = [
             "--camera", camera, "--width", "\(width)", "--height", "\(height)",
             "--zoom", "\(frame.zoom)", "--focal-length-35mm-capture", "\(frame.focal_length_35mm_capture)",

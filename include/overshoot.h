@@ -5,7 +5,13 @@
 
 typedef struct overshoot_pipeline overshoot_pipeline;
 
-typedef enum { OVERSHOOT_CAMERA_CANON_A3400 = 0, OVERSHOOT_CAMERA_NIKON_L11 = 1 } overshoot_camera;
+typedef enum {
+    OVERSHOOT_CAMERA_CANON_A3400 = 0,
+    OVERSHOOT_CAMERA_NIKON_L11 = 1,
+    OVERSHOOT_CAMERA_LEICA_M9 = 2,
+    OVERSHOOT_CAMERA_CANON_G9 = 3,
+    OVERSHOOT_CAMERA_PHONE = 4,
+} overshoot_camera;
 
 typedef struct {
     const char *make;

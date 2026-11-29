@@ -28,7 +28,7 @@ const band_count_max: u32 = workers_module.thread_count_max + 1;
 const tone_lut_size: u32 = 4096;
 
 comptime {
-    for ([_]Profile{ profiles.canon_a3400, profiles.nikon_l11 }) |profile| {
+    for (profiles.all) |profile| {
         assert(profile.native_width <= still_width_max);
         assert(profile.native_height <= still_height_max);
     }
@@ -1046,8 +1046,8 @@ const OutputPass = struct {
 };
 
 test "tone lut: monotonic from the black lift to 1" {
-    // Goal: the tone curve never inverts. Method: build both LUTs and scan them.
-    for ([_]*const Profile{ &profiles.canon_a3400, &profiles.nikon_l11 }) |profile| {
+    // Goal: the tone curve never inverts. Method: build each profile's LUT and scan it.
+    for (&profiles.all) |*profile| {
         var lut: [tone_lut_size]f32 = undefined;
         build_tone_lut(profile, &lut);
         try std.testing.expectEqual(profile.tone_black_lift, lut[0]);
