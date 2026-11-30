@@ -17,6 +17,7 @@ const Workers = workers_module.Workers;
 const Rows = workers_module.Rows;
 const Camera = profiles.Camera;
 const Profile = profiles.Profile;
+const HueMap = profiles.HueMap;
 
 pub const staging_width_max: u32 = 4032;
 pub const staging_height_max: u32 = 3024;
@@ -812,7 +813,7 @@ fn run_bloom(
     for (bloom) |b| blur_plane(pipeline, b, b, scratch, bloom_width, bloom_height, sigma, null);
 }
 
-// The pointwise mega-pass: exposure, flare, bloom, vignette, smear, noise, white balance,
+// The pointwise mega-pass: exposure, flare, bloom, vignette, smear, noise, white balance, hue map,
 // saturation, tone curve, and conversion to JPEG YCbCr.
 
 const MegaPass = struct {
@@ -826,7 +827,8 @@ const MegaPass = struct {
     bloom_width: u32,
     bloom_height: u32,
     bloom_strength: f32,
-    vignette_strength: f32,
+    vignette_r2: [3]f32,
+    vignette_r4: [3]f32,
     smear_strength: f32,
     column_excess: []const f32,
     noise_shot: f32,
@@ -835,6 +837,7 @@ const MegaPass = struct {
     seed: u32,
     block: u32,
     white_balance: [3]f32,
+    hue_map: ?*const HueMap,
     saturation: f32,
     tone_lut: *const [tone_lut_size]f32,
 
@@ -871,6 +874,7 @@ const MegaPass = struct {
     ) [3]f32 {
         assert(r2 >= 0);
         assert(x < mega.width);
+        const r4 = r2 * r2;
         const n_luma = filters.normal_approx(filters.noise_hash(mega.seed, x, y, 3));
         const bx = x / mega.block;
         const by = y / mega.block;
@@ -885,7 +889,7 @@ const MegaPass = struct {
                 fy / 8,
             );
             v += mega.bloom_strength * bloom;
-            v *= 1 - mega.vignette_strength * r2;
+            v *= 1 - mega.vignette_r2[c] * r2 - mega.vignette_r4[c] * r4;
             v += mega.smear_strength * mega.column_excess[x];
             const sigma = @sqrt(@max(v, 0) * mega.noise_shot + mega.noise_read * mega.noise_read) *
                 mega.noise_scale;
@@ -897,12 +901,13 @@ const MegaPass = struct {
         return out;
     }
 
-    /// White balance, saturation, tone curve, and RGB to JPEG YCbCr.
+    /// White balance, hue map, saturation, tone curve, and RGB to JPEG YCbCr.
     fn develop(mega: *const MegaPass, linear: [3]f32) [3]f32 {
         assert(linear[0] >= 0);
         assert(mega.saturation > 0);
         var rgb: [3]f32 = undefined;
         for (&rgb, linear, mega.white_balance) |*out, v, gain| out.* = v * gain;
+        if (mega.hue_map) |map| rgb = hue_adjust(map, rgb);
         const luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
         const s = mega.saturation;
         for (&rgb) |*v| {
@@ -953,7 +958,8 @@ fn run_mega(pipeline: *Pipeline, sets: [2]PlaneSet, width: u32, height: u32, in:
         .bloom_width = bloom_width,
         .bloom_height = bloom_height,
         .bloom_strength = profile.bloom_strength,
-        .vignette_strength = profile.vignette_strength,
+        .vignette_r2 = lerp3(profile.vignette_r2_wide, profile.vignette_r2_tele, in.frame.zoom),
+        .vignette_r4 = lerp3(profile.vignette_r4_wide, profile.vignette_r4_tele, in.frame.zoom),
         .smear_strength = profile.smear_strength,
         .column_excess = pipeline.column_excess[0..width],
         .noise_shot = profile.noise_shot * iso_factor,
@@ -962,10 +968,57 @@ fn run_mega(pipeline: *Pipeline, sets: [2]PlaneSet, width: u32, height: u32, in:
         .seed = in.frame.seed,
         .block = @max(1, @as(u32, @intFromFloat(@round(2 * in.scale)))),
         .white_balance = exposure.white_balance_gains(profile, in.frame.temperature_k),
+        .hue_map = if (profile.hue_map) |*map| map else null,
         .saturation = profile.saturation,
         .tone_lut = &pipeline.tone_lut,
     };
     run_stage(pipeline, &mega);
+}
+
+/// Moves hue, saturation and value by the map, interpolated between its six hues; greys pass
+/// through.
+fn hue_adjust(map: *const HueMap, rgb: [3]f32) [3]f32 {
+    assert(rgb[0] >= 0 and rgb[1] >= 0 and rgb[2] >= 0);
+    const max = @max(rgb[0], rgb[1], rgb[2]);
+    const min = @min(rgb[0], rgb[1], rgb[2]);
+    const chroma = max - min;
+    if (chroma <= 0) return rgb;
+    // Hexcone hue in sixths of the circle: 0 red, 1 yellow, 2 green, 3 cyan, 4 blue, 5 magenta.
+    var hue = if (max == rgb[0])
+        (rgb[1] - rgb[2]) / chroma
+    else if (max == rgb[1])
+        2 + (rgb[2] - rgb[0]) / chroma
+    else
+        4 + (rgb[0] - rgb[1]) / chroma;
+    if (hue < 0) hue += 6;
+    assert(hue >= 0 and hue <= 6);
+    const sector: u32 = @min(@as(u32, @intFromFloat(hue)), 5);
+    const t = hue - @as(f32, @floatFromInt(sector));
+    const a = map[sector];
+    const b = map[(sector + 1) % 6];
+    const shift = a.shift_degrees + (b.shift_degrees - a.shift_degrees) * t;
+    const saturation_gain = a.saturation + (b.saturation - a.saturation) * t;
+    const value_gain = a.value + (b.value - a.value) * t;
+    hue = @mod(hue + shift / 60, 6);
+    const saturation_in = chroma / max;
+    const saturation = @min(saturation_in * saturation_gain, 1);
+    // Scaled by saturation so value stays continuous where greys pass through unchanged.
+    const value = max * (1 + (value_gain - 1) * saturation_in);
+    var out: [3]f32 = undefined;
+    for (&out, [3]f32{ 5, 3, 1 }) |*channel, offset| {
+        // HSV to RGB: the weight is 0 within one sixth of this channel's primary, 1 beyond two.
+        const k = @mod(hue + offset, 6);
+        const weight = std.math.clamp(@min(k, 4 - k), 0, 1);
+        channel.* = value * (1 - saturation * weight);
+    }
+    return out;
+}
+
+fn lerp3(wide: [3]f32, tele: [3]f32, zoom: f32) [3]f32 {
+    assert(zoom >= 0 and zoom <= 1);
+    var out: [3]f32 = undefined;
+    for (&out, wide, tele) |*value, a, b| value.* = a + (b - a) * zoom;
+    return out;
 }
 
 fn srgb_oetf(x: f32) f32 {
