@@ -14,6 +14,24 @@ pub const Camera = enum(u32) {
 
 pub const camera_count: u32 = 5;
 
+/// Adjustments at the six primary and secondary hues, interpolated linearly around the hue circle.
+pub const HueMap = [6]HueAdjust;
+
+pub const HueAdjust = struct {
+    /// Degrees; positive turns red toward yellow. Stays under half the 60 degree spacing so
+    /// neighbouring hues never swap order.
+    shift_degrees: f32 = 0,
+    saturation: f32 = 1,
+    value: f32 = 1,
+};
+
+pub const hue_red: u32 = 0;
+pub const hue_yellow: u32 = 1;
+pub const hue_green: u32 = 2;
+pub const hue_cyan: u32 = 3;
+pub const hue_blue: u32 = 4;
+pub const hue_magenta: u32 = 5;
+
 pub const Profile = struct {
     make: [:0]const u8,
     model: [:0]const u8,
@@ -46,7 +64,11 @@ pub const Profile = struct {
     bloom_strength: f32,
     bloom_threshold: f32,
     bloom_sigma_px: f32,
-    vignette_strength: f32,
+    /// Light falloff per RGB channel: gain is `1 - vignette_r2 * r^2 - vignette_r4 * r^4`, with
+    /// r = 1 at the corner. Unequal channels tint the corners, as uncorrected lens colour shading
+    /// does.
+    vignette_r2: [3]f32,
+    vignette_r4: [3]f32,
     /// CCD smear: multiplies each column's mean overexposure. RAW highlights reach up to 16x the
     /// clip level after gain, so even small values draw a visible streak through bright lights.
     smear_strength: f32,
@@ -55,6 +77,8 @@ pub const Profile = struct {
     noise_read: f32,
     awb_strength: f32,
     saturation: f32,
+    /// Hue-specific colour, applied before `saturation`; null leaves every hue unchanged.
+    hue_map: ?HueMap,
     tone_contrast: f32,
     tone_black_lift: f32,
     /// Linear level that maps to black: crushes the rectified sensor-noise floor, which the steep
@@ -100,12 +124,14 @@ pub const canon_a3400: Profile = .{
     .bloom_strength = 0.08,
     .bloom_threshold = 0.8,
     .bloom_sigma_px = 40,
-    .vignette_strength = 0.25,
+    .vignette_r2 = .{ 0.25, 0.25, 0.25 },
+    .vignette_r4 = .{ 0, 0, 0 },
     .smear_strength = 0.015,
     .noise_shot = 0.0008,
     .noise_read = 0.0020,
     .awb_strength = 0.75,
     .saturation = 1.05,
+    .hue_map = null,
     .tone_contrast = 0.8,
     .tone_black_lift = 0.01,
     .tone_black_clip = 0.008,
@@ -148,12 +174,14 @@ pub const nikon_l11: Profile = .{
     .bloom_strength = 0.25,
     .bloom_threshold = 0.7,
     .bloom_sigma_px = 30,
-    .vignette_strength = 0.20,
+    .vignette_r2 = .{ 0.20, 0.20, 0.20 },
+    .vignette_r4 = .{ 0, 0, 0 },
     .smear_strength = 0.05,
     .noise_shot = 0.0006,
     .noise_read = 0.0015,
     .awb_strength = 0.8,
     .saturation = 1.30,
+    .hue_map = null,
     .tone_contrast = 0.10,
     .tone_black_lift = 0.08,
     .tone_black_clip = 0,
@@ -168,7 +196,8 @@ pub const nikon_l11: Profile = .{
 
 /// The 18 MP full-frame CCD, rendered as a 4:3 crop of its 3:2 frame. The two ends of the zoom
 /// stand for the 35 mm and 50 mm f/2 primes. Dense slide-like tone, near-daylight white balance,
-/// no anti-aliasing filter, and heavy corner falloff.
+/// no anti-aliasing filter, heavy corner falloff that loses red first (cyan corners), deep
+/// magenta-leaning reds and cyan-leaning blues.
 pub const leica_m9: Profile = .{
     .make = "Leica Camera AG",
     .model = "M9 Digital Camera",
@@ -199,12 +228,20 @@ pub const leica_m9: Profile = .{
     .bloom_strength = 0.04,
     .bloom_threshold = 0.85,
     .bloom_sigma_px = 24,
-    .vignette_strength = 0.28,
+    .vignette_r2 = .{ 0.30, 0.28, 0.27 },
+    .vignette_r4 = .{ 0.06, 0, 0 },
     .smear_strength = 0,
     .noise_shot = 0.0004,
     .noise_read = 0.0010,
     .awb_strength = 0.30,
     .saturation = 1.05,
+    .hue_map = hue_map: {
+        var map: HueMap = @splat(.{});
+        map[hue_red] = .{ .shift_degrees = -6, .saturation = 1.12, .value = 0.90 };
+        map[hue_green] = .{ .saturation = 0.95 };
+        map[hue_blue] = .{ .shift_degrees = -8, .saturation = 1.10, .value = 0.95 };
+        break :hue_map map;
+    },
     .tone_contrast = 0.70,
     .tone_black_lift = 0,
     .tone_black_clip = 0.008,
@@ -249,12 +286,14 @@ pub const canon_g9: Profile = .{
     .bloom_strength = 0.15,
     .bloom_threshold = 0.75,
     .bloom_sigma_px = 36,
-    .vignette_strength = 0.22,
+    .vignette_r2 = .{ 0.22, 0.22, 0.22 },
+    .vignette_r4 = .{ 0, 0, 0 },
     .smear_strength = 0.04,
     .noise_shot = 0.0010,
     .noise_read = 0.0025,
     .awb_strength = 0.70,
     .saturation = 1.15,
+    .hue_map = null,
     .tone_contrast = 0.60,
     .tone_black_lift = 0.005,
     .tone_black_clip = 0.006,
@@ -268,7 +307,8 @@ pub const canon_g9: Profile = .{
 };
 
 /// A generic 2010 5 MP phone camera: fixed lens with 4x digital zoom, overexposed with clipped,
-/// blooming highlights, milky shadows, smeary noise reduction and coarse oversharpening.
+/// blooming highlights, milky shadows, green-yellow corners from poor lens shading correction,
+/// smeary noise reduction and coarse oversharpening.
 pub const camera_phone: Profile = .{
     .make = "Generic",
     .model = "Camera Phone",
@@ -299,12 +339,14 @@ pub const camera_phone: Profile = .{
     .bloom_strength = 0.35,
     .bloom_threshold = 0.60,
     .bloom_sigma_px = 60,
-    .vignette_strength = 0.32,
+    .vignette_r2 = .{ 0.34, 0.30, 0.35 },
+    .vignette_r4 = .{ 0.03, 0, 0.04 },
     .smear_strength = 0,
     .noise_shot = 0.0014,
     .noise_read = 0.0035,
     .awb_strength = 0.55,
     .saturation = 1.22,
+    .hue_map = null,
     .tone_contrast = 0.30,
     .tone_black_lift = 0.06,
     .tone_black_clip = 0,
@@ -338,6 +380,18 @@ comptime {
         assert(profile.tone_black_clip < 0.1);
         assert(profile.focal_length_35mm_tele > profile.focal_length_35mm_wide);
         assert(profile.focal_length_mm_tele > profile.focal_length_mm_wide);
+        for (profile.vignette_r2, profile.vignette_r4) |r2, r4| {
+            assert(r2 >= 0);
+            // The corner keeps a positive gain.
+            assert(r2 + r4 < 1);
+        }
+        if (profile.hue_map) |map| {
+            for (map) |adjust| {
+                assert(@abs(adjust.shift_degrees) < 30);
+                assert(adjust.saturation > 0);
+                assert(adjust.value > 0);
+            }
+        }
     }
 }
 
