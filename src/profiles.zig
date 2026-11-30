@@ -4,9 +4,15 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
-pub const Camera = enum(u32) { canon_a3400 = 0, nikon_l11 = 1 };
+pub const Camera = enum(u32) {
+    canon_a3400 = 0,
+    nikon_l11 = 1,
+    leica_m9 = 2,
+    canon_g9 = 3,
+    camera_phone = 4,
+};
 
-pub const camera_count: u32 = 2;
+pub const camera_count: u32 = 5;
 
 pub const Profile = struct {
     make: [:0]const u8,
@@ -160,8 +166,166 @@ pub const nikon_l11: Profile = .{
     .has_date_stamp = false,
 };
 
+/// The 18 MP full-frame CCD, rendered as a 4:3 crop of its 3:2 frame. The two ends of the zoom
+/// stand for the 35 mm and 50 mm f/2 primes. Dense slide-like tone, near-daylight white balance,
+/// no anti-aliasing filter, and heavy corner falloff.
+pub const leica_m9: Profile = .{
+    .make = "Leica Camera AG",
+    .model = "M9 Digital Camera",
+    .native_width = 4608,
+    .native_height = 3456,
+    .focal_length_mm_wide = 35,
+    .focal_length_mm_tele = 50,
+    .focal_length_35mm_wide = 35,
+    .focal_length_35mm_tele = 50,
+    .aperture_wide = 2.0,
+    .aperture_tele = 2.0,
+    .iso_min = 160,
+    .iso_auto_max = 800,
+    .shutter_s_handheld = 1.0 / 50.0,
+    .shutter_s_slowest = 1.0 / 4.0,
+    .flash_shutter_s = 1.0 / 50.0,
+    .flash_iso = 160,
+    .meter_target = 0.19,
+    .shake_gain = 0.5,
+    .distortion_k1_wide = 0.004,
+    .distortion_k1_tele = 0.002,
+    .chromatic_aberration_wide = 0.0003,
+    .chromatic_aberration_tele = 0.0003,
+    .blur_sigma_px_center = 0.45,
+    .blur_sigma_px_corner = 0.7,
+    .blur_sigma_px_tele_add = 0,
+    .flare = 0.008,
+    .bloom_strength = 0.04,
+    .bloom_threshold = 0.85,
+    .bloom_sigma_px = 24,
+    .vignette_strength = 0.28,
+    .smear_strength = 0,
+    .noise_shot = 0.0004,
+    .noise_read = 0.0010,
+    .awb_strength = 0.30,
+    .saturation = 1.05,
+    .tone_contrast = 0.70,
+    .tone_black_lift = 0,
+    .tone_black_clip = 0.008,
+    .nr_luma_threshold = 0.006,
+    .nr_chroma_sigma_px = 0.8,
+    .sharpen_amount = 0.5,
+    .sharpen_sigma_px = 0.8,
+    .jpeg_quality = 0.93,
+    .file_megabytes_average = 5.0,
+    .has_date_stamp = false,
+};
+
+/// The 2007 1/1.7-inch 12 MP CCD compact: punchy warm colour, hard highlight clip with bloom and
+/// smear, crunchy chroma noise and firm sharpening.
+pub const canon_g9: Profile = .{
+    .make = "Canon",
+    .model = "Canon PowerShot G9",
+    .native_width = 4000,
+    .native_height = 3000,
+    .focal_length_mm_wide = 7.4,
+    .focal_length_mm_tele = 44.4,
+    .focal_length_35mm_wide = 35,
+    .focal_length_35mm_tele = 210,
+    .aperture_wide = 2.8,
+    .aperture_tele = 4.8,
+    .iso_min = 80,
+    .iso_auto_max = 400,
+    .shutter_s_handheld = 1.0 / 30.0,
+    .shutter_s_slowest = 1.0 / 8.0,
+    .flash_shutter_s = 1.0 / 60.0,
+    .flash_iso = 200,
+    .meter_target = 0.22,
+    .shake_gain = 0.35,
+    .distortion_k1_wide = 0.035,
+    .distortion_k1_tele = -0.004,
+    .chromatic_aberration_wide = 0.0010,
+    .chromatic_aberration_tele = 0.0014,
+    .blur_sigma_px_center = 0.8,
+    .blur_sigma_px_corner = 1.6,
+    .blur_sigma_px_tele_add = 0.6,
+    .flare = 0.02,
+    .bloom_strength = 0.15,
+    .bloom_threshold = 0.75,
+    .bloom_sigma_px = 36,
+    .vignette_strength = 0.22,
+    .smear_strength = 0.04,
+    .noise_shot = 0.0010,
+    .noise_read = 0.0025,
+    .awb_strength = 0.70,
+    .saturation = 1.15,
+    .tone_contrast = 0.60,
+    .tone_black_lift = 0.005,
+    .tone_black_clip = 0.006,
+    .nr_luma_threshold = 0.015,
+    .nr_chroma_sigma_px = 1.0,
+    .sharpen_amount = 1.4,
+    .sharpen_sigma_px = 1.1,
+    .jpeg_quality = 0.92,
+    .file_megabytes_average = 3.5,
+    .has_date_stamp = false,
+};
+
+/// A generic 2010 5 MP phone camera: fixed lens with 4x digital zoom, overexposed with clipped,
+/// blooming highlights, milky shadows, smeary noise reduction and coarse oversharpening.
+pub const camera_phone: Profile = .{
+    .make = "Generic",
+    .model = "Camera Phone",
+    .native_width = 2592,
+    .native_height = 1944,
+    .focal_length_mm_wide = 3.85,
+    .focal_length_mm_tele = 15.4,
+    .focal_length_35mm_wide = 30,
+    .focal_length_35mm_tele = 120,
+    .aperture_wide = 2.8,
+    .aperture_tele = 2.8,
+    .iso_min = 64,
+    .iso_auto_max = 800,
+    .shutter_s_handheld = 1.0 / 15.0,
+    .shutter_s_slowest = 1.0 / 8.0,
+    .flash_shutter_s = 1.0 / 15.0,
+    .flash_iso = 400,
+    .meter_target = 0.30,
+    .shake_gain = 0.9,
+    .distortion_k1_wide = 0.015,
+    .distortion_k1_tele = 0.001,
+    .chromatic_aberration_wide = 0.0020,
+    .chromatic_aberration_tele = 0.0008,
+    .blur_sigma_px_center = 1.2,
+    .blur_sigma_px_corner = 2.6,
+    .blur_sigma_px_tele_add = 1.5,
+    .flare = 0.06,
+    .bloom_strength = 0.35,
+    .bloom_threshold = 0.60,
+    .bloom_sigma_px = 60,
+    .vignette_strength = 0.32,
+    .smear_strength = 0,
+    .noise_shot = 0.0014,
+    .noise_read = 0.0035,
+    .awb_strength = 0.55,
+    .saturation = 1.22,
+    .tone_contrast = 0.30,
+    .tone_black_lift = 0.06,
+    .tone_black_clip = 0,
+    .nr_luma_threshold = 0.035,
+    .nr_chroma_sigma_px = 2.0,
+    .sharpen_amount = 1.8,
+    .sharpen_sigma_px = 2.0,
+    .jpeg_quality = 0.75,
+    .file_megabytes_average = 1.2,
+    .has_date_stamp = false,
+};
+
+/// Every profile, indexed by `Camera`.
+pub const all = [camera_count]Profile{ canon_a3400, nikon_l11, leica_m9, canon_g9, camera_phone };
+
 comptime {
-    for ([_]Profile{ canon_a3400, nikon_l11 }) |profile| {
+    assert(std.enums.values(Camera).len == camera_count);
+    for (std.enums.values(Camera)) |camera| {
+        assert(std.mem.eql(u8, all[@backingInt(camera)].model, profile_for(camera).model));
+    }
+    for (all) |profile| {
         // The tone curve stays monotonic only while the contrast term is below 1.
         assert(@abs(profile.tone_contrast) < 1);
         assert(profile.awb_strength >= 0);
@@ -182,6 +346,9 @@ pub fn profile_for(camera: Camera) *const Profile {
     const profile: *const Profile = switch (camera) {
         .canon_a3400 => &canon_a3400,
         .nikon_l11 => &nikon_l11,
+        .leica_m9 => &leica_m9,
+        .canon_g9 => &canon_g9,
+        .camera_phone => &camera_phone,
     };
     assert(profile.native_width > 0);
     return profile;

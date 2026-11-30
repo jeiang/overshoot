@@ -10,7 +10,7 @@ const pipeline_module = overshoot.pipeline;
 
 const usage =
     \\usage:
-    \\  overshoot-cli render --camera canon|nikon --input <image> --output <jpg>
+    \\  overshoot-cli render --camera canon|nikon|leica|g9|phone --input <image> --output <jpg>
     \\      [--facebook <jpg>] [--zoom 0..1] [--exposure-time S --iso N --aperture F]
     \\      [--focal-length-35mm-capture MM] [--temperature K] [--flash] [--seed N]
     \\  --input-f16 <file> --width W --height H replaces --input with a linear RGBA f16
@@ -94,7 +94,13 @@ fn parse_render(arguments: []const [:0]const u8) RenderOptions {
                 options.camera = .canon_a3400;
             } else if (std.mem.eql(u8, value, "nikon")) {
                 options.camera = .nikon_l11;
-            } else fail("--camera must be canon or nikon, not {s}", .{value});
+            } else if (std.mem.eql(u8, value, "leica")) {
+                options.camera = .leica_m9;
+            } else if (std.mem.eql(u8, value, "g9")) {
+                options.camera = .canon_g9;
+            } else if (std.mem.eql(u8, value, "phone")) {
+                options.camera = .camera_phone;
+            } else fail("--camera must be canon, nikon, leica, g9 or phone, not {s}", .{value});
         } else if (std.mem.eql(u8, flag, "--input")) {
             options.input = value;
         } else if (std.mem.eql(u8, flag, "--input-f16")) {
