@@ -263,8 +263,9 @@ pub const leica_m9: Profile = .{
     .has_date_stamp = false,
 };
 
-/// The 2007 1/1.7-inch 12 MP CCD compact: punchy warm colour, hard highlight clip with bloom and
-/// smear, crunchy chroma noise and firm sharpening.
+/// The 2007 1/1.7-inch 12 MP CCD compact: warm colour with stronger reds and blues, red toward
+/// orange, yellow toward green, cyan toward blue and blue toward purple, almost no vignetting,
+/// hard highlight clip with bloom and smear, crunchy chroma noise and firm sharpening.
 pub const canon_g9: Profile = .{
     .make = "Canon",
     .model = "Canon PowerShot G9",
@@ -303,8 +304,15 @@ pub const canon_g9: Profile = .{
     .noise_shot = 0.0010,
     .noise_read = 0.0025,
     .awb_strength = 0.70,
-    .saturation = 1.15,
-    .hue_map = null,
+    .saturation = 0.88,
+    .hue_map = hue_map: {
+        var map: HueMap = @splat(.{});
+        map[hue_red] = .{ .shift_degrees = 4, .saturation = 1.05 };
+        map[hue_yellow] = .{ .shift_degrees = 4 };
+        map[hue_cyan] = .{ .shift_degrees = 3 };
+        map[hue_blue] = .{ .shift_degrees = 4, .saturation = 1.05 };
+        break :hue_map map;
+    },
     .tone_contrast = 0.60,
     .tone_black_lift = 0.005,
     .tone_black_clip = 0.006,
