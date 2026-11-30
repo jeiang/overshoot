@@ -196,8 +196,9 @@ pub const nikon_l11: Profile = .{
 
 /// The 18 MP full-frame CCD, rendered as a 4:3 crop of its 3:2 frame. The two ends of the zoom
 /// stand for the 35 mm and 50 mm f/2 primes. Dense slide-like tone, near-daylight white balance,
-/// no anti-aliasing filter, heavy corner falloff that loses red first (cyan corners), deep
-/// magenta-leaning reds and cyan-leaning blues.
+/// no anti-aliasing filter, heavy corner falloff with slightly cyan corners (the thick cover glass
+/// absorbs oblique red), and the JPEG's hue twists: red toward orange, yellow toward green and
+/// cyan toward blue.
 pub const leica_m9: Profile = .{
     .make = "Leica Camera AG",
     .model = "M9 Digital Camera",
@@ -228,8 +229,8 @@ pub const leica_m9: Profile = .{
     .bloom_strength = 0.04,
     .bloom_threshold = 0.85,
     .bloom_sigma_px = 24,
-    .vignette_r2 = .{ 0.30, 0.28, 0.27 },
-    .vignette_r4 = .{ 0.06, 0, 0 },
+    .vignette_r2 = .{ 0.29, 0.28, 0.28 },
+    .vignette_r4 = .{ 0.03, 0, 0 },
     .smear_strength = 0,
     .noise_shot = 0.0004,
     .noise_read = 0.0010,
@@ -237,9 +238,9 @@ pub const leica_m9: Profile = .{
     .saturation = 1.05,
     .hue_map = hue_map: {
         var map: HueMap = @splat(.{});
-        map[hue_red] = .{ .shift_degrees = -6, .saturation = 1.12, .value = 0.90 };
-        map[hue_green] = .{ .saturation = 0.95 };
-        map[hue_blue] = .{ .shift_degrees = -8, .saturation = 1.10, .value = 0.95 };
+        map[hue_red] = .{ .shift_degrees = 5, .saturation = 1.08 };
+        map[hue_yellow] = .{ .shift_degrees = 4 };
+        map[hue_cyan] = .{ .shift_degrees = 5, .saturation = 1.05 };
         break :hue_map map;
     },
     .tone_contrast = 0.70,
@@ -307,8 +308,8 @@ pub const canon_g9: Profile = .{
 };
 
 /// A generic 2010 5 MP phone camera: fixed lens with 4x digital zoom, overexposed with clipped,
-/// blooming highlights, milky shadows, green-yellow corners from poor lens shading correction,
-/// smeary noise reduction and coarse oversharpening.
+/// blooming highlights, milky shadows, a pinkish centre and greener corners from residual lens
+/// shading, smeary noise reduction and coarse oversharpening.
 pub const camera_phone: Profile = .{
     .make = "Generic",
     .model = "Camera Phone",
@@ -339,8 +340,8 @@ pub const camera_phone: Profile = .{
     .bloom_strength = 0.35,
     .bloom_threshold = 0.60,
     .bloom_sigma_px = 60,
-    .vignette_r2 = .{ 0.34, 0.30, 0.35 },
-    .vignette_r4 = .{ 0.03, 0, 0.04 },
+    .vignette_r2 = .{ 0.32, 0.30, 0.32 },
+    .vignette_r4 = .{ 0.01, 0, 0.01 },
     .smear_strength = 0,
     .noise_shot = 0.0014,
     .noise_read = 0.0035,
