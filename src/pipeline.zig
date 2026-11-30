@@ -958,8 +958,8 @@ fn run_mega(pipeline: *Pipeline, sets: [2]PlaneSet, width: u32, height: u32, in:
         .bloom_width = bloom_width,
         .bloom_height = bloom_height,
         .bloom_strength = profile.bloom_strength,
-        .vignette_r2 = profile.vignette_r2,
-        .vignette_r4 = profile.vignette_r4,
+        .vignette_r2 = lerp3(profile.vignette_r2_wide, profile.vignette_r2_tele, in.frame.zoom),
+        .vignette_r4 = lerp3(profile.vignette_r4_wide, profile.vignette_r4_tele, in.frame.zoom),
         .smear_strength = profile.smear_strength,
         .column_excess = pipeline.column_excess[0..width],
         .noise_shot = profile.noise_shot * iso_factor,
@@ -1011,6 +1011,13 @@ fn hue_adjust(map: *const HueMap, rgb: [3]f32) [3]f32 {
         const weight = std.math.clamp(@min(k, 4 - k), 0, 1);
         channel.* = value * (1 - saturation * weight);
     }
+    return out;
+}
+
+fn lerp3(wide: [3]f32, tele: [3]f32, zoom: f32) [3]f32 {
+    assert(zoom >= 0 and zoom <= 1);
+    var out: [3]f32 = undefined;
+    for (&out, wide, tele) |*value, a, b| value.* = a + (b - a) * zoom;
     return out;
 }
 
