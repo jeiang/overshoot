@@ -1,0 +1,26 @@
+# Lints, tests and builds an unsigned app for every pull request; nothing is signed or uploaded.
+name: Build
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+
+      - name: Lint and test
+        run: nix develop -c zig build lint test
+
+      - name: Build app (unsigned)
+        run: nix develop -c zig build app -Dapp-sign=false
