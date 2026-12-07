@@ -26,7 +26,6 @@ struct StatusBar: View {
                     .font(Theme.font(11))
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
-                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(.white, lineWidth: 1))
             }
             Spacer(minLength: 0)
             Text(String(shotsRemaining))

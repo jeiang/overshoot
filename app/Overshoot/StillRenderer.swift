@@ -21,7 +21,7 @@ enum StillRenderer {
         previewFocalLength35mm: Float
     ) -> CameraState {
         dispatchPrecondition(condition: .onQueue(StillPipeline.queue))
-        guard let pipeline = StillPipeline.acquire() else { return .error("Not enough memory") }
+        guard let pipeline = StillPipeline.acquire() else { return .error("Close other apps and try again") }
         guard let (image, temperature) = decode(photo) else { return .error("Cannot read the photo") }
         let width = Int(image.extent.width)
         let height = Int(image.extent.height)
@@ -43,13 +43,13 @@ enum StillRenderer {
         let outputWidth = Int(result.output_width)
         let outputHeight = Int(result.output_height)
         guard let bitmap = RGBAImage.context(width: outputWidth, height: outputHeight), let data = bitmap.data else {
-            return .error("Not enough memory")
+            return .error("Close other apps and try again")
         }
         data.copyMemory(from: result.output_rgba, byteCount: outputWidth * outputHeight * 4)
         if settings.camera.hasDateStamp, settings.dateStamp != .off {
             DateStamp.draw(in: bitmap, date: clockDate, includeTime: settings.dateStamp == .dateTime, orientation: orientation)
         }
-        guard let cgImage = bitmap.makeImage() else { return .error("Not enough memory") }
+        guard let cgImage = bitmap.makeImage() else { return .error("Close other apps and try again") }
         let properties = PhotoMetadata.properties(
             camera: settings.camera,
             result: result,
