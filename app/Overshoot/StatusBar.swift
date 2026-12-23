@@ -6,9 +6,10 @@ import UIKit
 struct StatusBar: View {
     @Environment(CameraModel.self) private var model
     let vertical: Bool
+    @State private var shotsRemaining = 0
 
     var body: some View {
-        let layout = vertical ? AnyLayout(VStackLayout(spacing: 14)) : AnyLayout(HStackLayout(spacing: 14))
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         layout {
             Button {
                 model.camera = model.camera.next
@@ -17,9 +18,10 @@ struct StatusBar: View {
                     Image(systemName: "camera.fill").foregroundStyle(Theme.orange)
                     Text(model.camera.badge)
                 }
+                .statusKey()
             }
             .accessibilityLabel("Camera: \(model.camera.name). Tap to switch.")
-            Button { model.flash = model.flash.next } label: { FlashIcon(mode: model.flash) }
+            Button { model.flash = model.flash.next } label: { FlashIcon(mode: model.flash).statusKey() }
                 .accessibilityLabel("Flash \(model.flash.rawValue)")
             if model.camera.hasDateStamp, model.dateStamp != .off {
                 Text("DATE")
@@ -31,6 +33,7 @@ struct StatusBar: View {
             Text(String(shotsRemaining))
                 .monospacedDigit()
                 .accessibilityLabel("\(shotsRemaining) shots remaining")
+                .padding(vertical ? .bottom : .trailing, 14)
             BatteryIcon()
         }
         .font(Theme.font(15))
@@ -39,14 +42,25 @@ struct StatusBar: View {
         .padding(vertical ? .vertical : .horizontal, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(BarBackground().ignoresSafeArea())
+        .task(id: [Int(model.camera.rawValue), model.photosSaved]) {
+            shotsRemaining = await Self.shotsRemaining(for: model.camera)
+        }
     }
 
-    private var shotsRemaining: Int {
+    /// Runs off the main thread: iOS may take a while to work out how much space it can free.
+    private nonisolated static func shotsRemaining(for camera: Camera) async -> Int {
         let url = URL(fileURLWithPath: NSHomeDirectory())
         let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         let bytes = Double(values?.volumeAvailableCapacityForImportantUsage ?? 0)
-        let perShot = Double(model.camera.info.file_megabytes_average) * 1e6
+        let perShot = Double(camera.info.file_megabytes_average) * 1e6
         return min(9999, Int(bytes / perShot))
+    }
+}
+
+private extension View {
+    /// A comfortable touch target around a small status icon.
+    func statusKey() -> some View {
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
     }
 }
 
@@ -67,15 +81,19 @@ struct FlashIcon: View {
 }
 
 private struct BatteryIcon: View {
+    @State private var level = UIDevice.current.batteryLevel
+
     var body: some View {
         Image(systemName: symbol)
             .foregroundStyle(level >= 0 && level < 0.125 ? Theme.warning : .white)
             .accessibilityHidden(true)
-    }
-
-    private var level: Float {
-        UIDevice.current.isBatteryMonitoringEnabled = true
-        return UIDevice.current.batteryLevel
+            .onAppear {
+                UIDevice.current.isBatteryMonitoringEnabled = true
+                level = UIDevice.current.batteryLevel
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)) { _ in
+                level = UIDevice.current.batteryLevel
+            }
     }
 
     private var symbol: String {

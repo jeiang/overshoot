@@ -19,12 +19,15 @@ struct CameraScreen: View {
             let landscape = geometry.size.width > geometry.size.height
             Group {
                 if landscape {
+                    // The picture runs under the home indicator to the bottom edge.
+                    let height = geometry.size.height + geometry.safeAreaInsets.bottom
                     HStack(spacing: 0) {
                         StatusBar(vertical: true)
                         Viewfinder(previewRotation: previewRotation)
-                            .frame(width: geometry.size.height * 4 / 3, height: geometry.size.height)
+                            .frame(width: height * 4 / 3, height: height)
                         SoftKeyBar(vertical: true, openGallery: openGallery, openMenu: openMenu)
                     }
+                    .frame(height: height)
                 } else {
                     VStack(spacing: 0) {
                         StatusBar(vertical: false).frame(height: 48)
@@ -40,7 +43,6 @@ struct CameraScreen: View {
                         Color.black.opacity(0.4).ignoresSafeArea().onTapGesture { menuOpen = false }
                         MenuPanel { menuOpen = false }
                             .frame(maxWidth: 440)
-                            .fixedSize(horizontal: false, vertical: true)
                             .padding(16)
                     }
                 }
