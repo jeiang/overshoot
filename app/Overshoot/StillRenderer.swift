@@ -133,17 +133,14 @@ enum StillRenderer {
         let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue
         let aperture = (exif[kCGImagePropertyExifFNumber as String] as? NSNumber)?.floatValue
         let focal = (exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] as? NSNumber)?.floatValue
-        let valid = exposure != nil && iso != nil && aperture != nil
         return overshoot_frame(
-            camera: settings.camera.rawValue,
-            zoom: settings.zoom,
-            metadata_valid: valid ? 1 : 0,
-            exposure_time_s: exposure ?? 0,
-            iso: iso ?? 0,
-            aperture: aperture ?? 0,
-            flash_fired: photo.resolvedSettings.isFlashEnabled ? 1 : 0,
-            focal_length_35mm_capture: focal.flatMap { $0 > 0 ? $0 : nil } ?? previewFocalLength35mm,
-            temperature_k: max(0, temperature.isFinite ? temperature : 0),
+            settings: settings,
+            exposureTime: exposure,
+            iso: iso,
+            aperture: aperture,
+            flashFired: photo.resolvedSettings.isFlashEnabled,
+            focalLength35mm: focal.flatMap { $0 > 0 ? $0 : nil } ?? previewFocalLength35mm,
+            temperature: temperature,
             seed: UInt32(truncatingIfNeeded: Int64(photo.timestamp.value))
         )
     }

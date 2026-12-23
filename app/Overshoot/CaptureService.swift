@@ -125,7 +125,11 @@ final class CaptureService: NSObject {
 
     func capturePhoto() {
         sessionQueue.async { [self] in
-            guard let device else { return }
+            // Without a live connection, as during an interruption, capturePhoto throws an exception.
+            guard let device, session.isRunning, photoOutput.connection(with: .video)?.isActive == true else {
+                finish(.error("The camera is not available right now"))
+                return
+            }
             paused = true
             let settings = self.settings
             let photoSettings: AVCapturePhotoSettings
@@ -185,19 +189,15 @@ extension CaptureService: AVCaptureVideoDataOutputSampleBufferDelegate {
             height: UInt32(height),
             row_bytes: UInt32(CVPixelBufferGetBytesPerRow(pixelBuffer))
         )
-        let gains = device.deviceWhiteBalanceGains
-        let temperature = device.temperatureAndTintValues(for: gains).temperature
         frameCounter &+= 1
         var frame = overshoot_frame(
-            camera: settings.camera.rawValue,
-            zoom: settings.zoom,
-            metadata_valid: 1,
-            exposure_time_s: Float(device.exposureDuration.seconds),
+            settings: settings,
+            exposureTime: Float(device.exposureDuration.seconds),
             iso: device.iso,
             aperture: device.lensAperture,
-            flash_fired: 0,
-            focal_length_35mm_capture: focalLength35mm(device),
-            temperature_k: max(0, temperature),
+            flashFired: false,
+            focalLength35mm: focalLength35mm(device),
+            temperature: temperature(device),
             seed: frameCounter
         )
         let result = preview.process(&source, &frame)
@@ -205,6 +205,15 @@ extension CaptureService: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let image = RGBAImage.make(result.output_rgba, width: Int(result.output_width), height: Int(result.output_height)) else { return }
         CaptureDump.record(preview: image)
         DispatchQueue.main.async { [weak self] in self?.model?.previewImage = image }
+    }
+
+    /// The scene's white-balance temperature, or 0 when the gains are outside the range that
+    /// `temperatureAndTintValues` accepts without an exception.
+    private func temperature(_ device: AVCaptureDevice) -> Float {
+        let gains = device.deviceWhiteBalanceGains
+        let range = 1...max(1, device.maxWhiteBalanceGain)
+        guard [gains.redGain, gains.greenGain, gains.blueGain].allSatisfy(range.contains) else { return 0 }
+        return device.temperatureAndTintValues(for: gains).temperature
     }
 }
 

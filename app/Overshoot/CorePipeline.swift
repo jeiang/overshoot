@@ -53,6 +53,37 @@ enum Camera: UInt32, CaseIterable {
     }
 }
 
+extension overshoot_frame {
+    /// The core asserts its input, so exposure the device reports as missing, zero or not finite
+    /// is passed as unknown; the core then keeps a neutral exposure.
+    init(
+        settings: CaptureSettings,
+        exposureTime: Float?,
+        iso: Float?,
+        aperture: Float?,
+        flashFired: Bool,
+        focalLength35mm: Float,
+        temperature: Float,
+        seed: UInt32
+    ) {
+        let exposure = [exposureTime, iso, aperture].map { $0 ?? 0 }
+        let known = exposure.allSatisfy { $0.isFinite && $0 > 0 }
+        self.init(
+            camera: settings.camera.rawValue,
+            zoom: settings.zoom,
+            metadata_valid: known ? 1 : 0,
+            exposure_time_s: known ? exposure[0] : 0,
+            iso: known ? exposure[1] : 0,
+            aperture: known ? exposure[2] : 0,
+            flash_fired: flashFired ? 1 : 0,
+            // 26 mm is the main camera of the iPhone 16.
+            focal_length_35mm_capture: focalLength35mm.isFinite && focalLength35mm > 0 ? focalLength35mm : 26,
+            temperature_k: temperature.isFinite ? max(0, temperature) : 0,
+            seed: seed
+        )
+    }
+}
+
 /// The live viewfinder pipeline: 480x640 portrait output, created once at app start.
 final class PreviewPipeline {
     static let width: UInt32 = 480
