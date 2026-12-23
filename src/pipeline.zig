@@ -37,7 +37,6 @@ const bloom_scale: u32 = 8;
 comptime {
     assert(lanes == bloom_scale);
     for (profiles.all.values) |profile| {
-        assert(profile.native_width % lanes == 0);
         assert(profile.native_width <= still_width_max);
         assert(profile.native_height <= still_height_max);
     }
@@ -96,14 +95,13 @@ pub const Pipeline = struct {
     pub fn init(pipeline: *Pipeline, gpa: std.mem.Allocator, options: Options) !void {
         assert(options.output_width_max > 0);
         assert(options.output_height_max > 0);
-        assert(options.output_width_max % lanes == 0);
         assert(options.thread_count <= workers_module.thread_count_max);
         if (options.kind == .still) {
             assert(options.output_width_max >= still_width_max);
             assert(options.output_height_max >= still_height_max);
         }
         const plane_capacity = @as(usize, options.output_width_max) * options.output_height_max;
-        const bloom_capacity = @as(usize, @divExact(options.output_width_max, bloom_scale)) *
+        const bloom_capacity = @as(usize, @divCeil(options.output_width_max, bloom_scale)) *
             @divCeil(options.output_height_max, bloom_scale);
         const slab = try gpa.alloc(f32, plane_count * plane_capacity);
         errdefer gpa.free(slab);
@@ -352,6 +350,32 @@ fn run_stage(pipeline: *Pipeline, context: anytype) void {
     pipeline.workers.run(.{ .function = Stage(Context).function, .context = context });
 }
 
+/// The vector at `index`; lanes past the end of the row read as 0.
+fn load(row: []const f32, index: usize) V {
+    assert(index < row.len);
+    if (index + lanes <= row.len) return row[index..][0..lanes].*;
+    var values: [lanes]f32 = @splat(0);
+    @memcpy(values[0 .. row.len - index], row[index..]);
+    return values;
+}
+
+/// Writes the vector at `index`, without the lanes past the end of the row.
+fn store(
+    comptime T: type,
+    comptime len: u32,
+    row: []T,
+    index: usize,
+    values: @Vector(len, T),
+) void {
+    assert(index < row.len);
+    if (index + len <= row.len) {
+        row[index..][0..len].* = values;
+    } else {
+        const array: [len]T = values;
+        @memcpy(row[index..], array[0 .. row.len - index]);
+    }
+}
+
 // Remap: lens distortion, chromatic aberration, zoom crop and resampling.
 
 const srgb_to_linear_table: [256]f32 = blk: {
@@ -498,7 +522,8 @@ fn Remap(comptime Source: type) type {
                         }
                     }
                     for (remap.out, sum) |out, total| {
-                        out[y * remap.width + x ..][0..lanes].* = total * splat(weight);
+                        const row = out[y * remap.width ..][0..remap.width];
+                        store(f32, lanes, row, x, total * splat(weight));
                     }
                 }
             }
@@ -726,11 +751,10 @@ const StatsPass = struct {
         for (rows.begin..rows.end) |y| {
             const offset = y * stats.width;
             for (0..3) |c| {
+                const row = stats.planes[c][offset..][0..stats.width];
                 var row_sum = splat(0);
                 var x: u32 = 0;
-                while (x < stats.width) : (x += lanes) {
-                    row_sum += stats.planes[c][offset + x ..][0..lanes].*;
-                }
+                while (x < stats.width) : (x += lanes) row_sum += load(row, x);
                 sums[c] += @reduce(.Add, row_sum);
             }
             for (excess, stats.planes[1][offset..][0..stats.width]) |*e, g| {
@@ -789,12 +813,14 @@ const BloomDownsample = struct {
         for (rows.begin..rows.end) |by| {
             const y_begin = by * bloom_scale;
             const y_end = @min(y_begin + bloom_scale, down.image_height);
-            const count: f32 = @floatFromInt((y_end - y_begin) * bloom_scale);
             for (down.planes, down.bloom) |plane, bloom| {
                 for (bloom[by * down.bloom_width ..][0..down.bloom_width], 0..) |*texel, bx| {
+                    const x = bx * bloom_scale;
+                    const columns = @min(bloom_scale, down.width - x);
+                    const count: f32 = @floatFromInt((y_end - y_begin) * columns);
                     var sum = splat(0);
                     for (y_begin..y_end) |y| {
-                        const values: V = plane[y * down.width + bx * lanes ..][0..lanes].*;
+                        const values = load(plane[y * down.width ..][0..down.width], x);
                         // Clipped like the sensor: RAW highlights reach up to 16x white after
                         // gain and would spread a haze over the shadows.
                         const clipped = @min(values * splat(down.gain), splat(1));
@@ -818,7 +844,7 @@ fn run_bloom(
 ) void {
     assert(gain > 0);
     assert(scale > 0);
-    const bloom_width = @divExact(width, bloom_scale);
+    const bloom_width = @divCeil(width, bloom_scale);
     const bloom_height = @divCeil(height, bloom_scale);
     const bloom: PlaneSet = .{
         pipeline.bloom_plane(0, bloom_width, bloom_height),
@@ -878,7 +904,7 @@ const MegaPass = struct {
             while (x < mega.width) : (x += lanes) {
                 const ycc = mega.develop(mega.sensor(x, @intCast(y)));
                 for (mega.target, ycc) |target, values| {
-                    target[y * mega.width + x ..][0..lanes].* = values;
+                    store(f32, lanes, target[y * mega.width ..][0..mega.width], x, values);
                 }
             }
         }
@@ -886,7 +912,7 @@ const MegaPass = struct {
 
     /// Light on the emulated sensor, after the sensor clip, for one vector of pixels.
     fn sensor(mega: *const MegaPass, x: u32, y: u32) [3]V {
-        assert(x + lanes <= mega.width);
+        assert(x < mega.width);
         assert(y < mega.height);
         const half_w = @as(f32, @floatFromInt(mega.width)) / 2;
         const half_h = @as(f32, @floatFromInt(mega.height)) / 2;
@@ -899,11 +925,11 @@ const MegaPass = struct {
         const n_luma = filters.normal_approx(filters.noise_channel(position, 3));
         const shift = mega.block_shift;
         const block = filters.noise_position(mega.seed, columns >> @splat(shift), y >> shift);
-        const excess: V = mega.column_excess[x..][0..lanes].*;
+        const excess = load(mega.column_excess, x);
         var out: [3]V = undefined;
         for (&out, 0..) |*channel, c| {
-            const source: V = mega.source[c][@as(usize, y) * mega.width + x ..][0..lanes].*;
-            var v = source * splat(mega.gain) + splat(mega.flare_add[c]);
+            const row = mega.source[c][@as(usize, y) * mega.width ..][0..mega.width];
+            var v = load(row, x) * splat(mega.gain) + splat(mega.flare_add[c]);
             v += splat(mega.bloom_strength) * mega.bloom_at(c, x, y);
             v *= splat(1) - splat(mega.vignette_r2[c]) * r2 - splat(mega.vignette_r4[c]) * r4;
             v += splat(mega.smear_strength) * excess;
@@ -921,7 +947,7 @@ const MegaPass = struct {
     /// blends from the texel before, its right half toward the texel after.
     fn bloom_at(mega: *const MegaPass, c: usize, x: u32, y: u32) V {
         assert(x % bloom_scale == 0);
-        assert(mega.bloom_width * bloom_scale == mega.width);
+        assert(mega.bloom_width == @divCeil(mega.width, bloom_scale));
         const centre = (@as(f32, @floatFromInt(y)) + 0.5) / bloom_scale - 0.5;
         const fy = std.math.clamp(centre, 0, @as(f32, @floatFromInt(mega.bloom_height - 1)));
         const y0: u32 = @intFromFloat(fy);
@@ -979,7 +1005,7 @@ fn run_mega(pipeline: *Pipeline, sets: [2]PlaneSet, width: u32, height: u32, in:
     const profile = profiles.profile_for(in.frame.camera);
     const gain = in.virtual.gain;
     const iso_factor = in.virtual.iso / 100;
-    const bloom_width = @divExact(width, bloom_scale);
+    const bloom_width = @divCeil(width, bloom_scale);
     const bloom_height = @divCeil(height, bloom_scale);
     const mega: MegaPass = .{
         .source = sets[0],
@@ -1139,20 +1165,21 @@ const OutputPass = struct {
     fn run(pass: *const OutputPass, rows: Rows, band_index: u32) void {
         assert(band_index < band_count);
         assert(pass.out.len == @as(usize, pass.width) * pass.height * 4);
+        const end = @as(usize, rows.end) * pass.width;
         var index = @as(usize, rows.begin) * pass.width;
-        while (index < @as(usize, rows.end) * pass.width) : (index += lanes) {
-            const luma: V = pass.luma[index..][0..lanes].*;
-            const blurred: V = pass.blurred[index..][0..lanes].*;
-            const cb: V = pass.cb[index..][0..lanes].*;
-            const cr: V = pass.cr[index..][0..lanes].*;
+        while (index < end) : (index += lanes) {
+            const luma = load(pass.luma[0..end], index);
+            const blurred = load(pass.blurred[0..end], index);
+            const cb = load(pass.cb[0..end], index);
+            const cr = load(pass.cr[0..end], index);
             // Unsharp mask without a clamp: the clamp at output makes the overshoot halos.
             const y = luma + splat(pass.amount) * (luma - blurred);
-            pass.out[index * 4 ..][0 .. lanes * 4].* = std.simd.interlace(.{
+            store(u8, lanes * 4, pass.out[0 .. end * 4], index * 4, std.simd.interlace(.{
                 to_bytes(y + splat(1.402) * cr),
                 to_bytes(y - splat(0.344136) * cb - splat(0.714136) * cr),
                 to_bytes(y + splat(1.772) * cb),
                 @as(@Vector(lanes, u8), @splat(255)),
-            });
+            }));
         }
     }
 };
@@ -1209,8 +1236,8 @@ test "remap: identity settings reproduce the source" {
 }
 
 fn render_test_preview(thread_count: u32, seed: u32, output: []u8) !void {
-    const width = 64;
-    const height = 48;
+    const width = 60;
+    const height = 45;
     var pipeline: Pipeline = undefined;
     try pipeline.init(std.testing.allocator, .{
         .kind = .preview,
@@ -1246,11 +1273,11 @@ fn render_test_preview(thread_count: u32, seed: u32, output: []u8) !void {
 }
 
 test "pipeline: deterministic across thread counts, seed-dependent" {
-    // Goal: the output depends on the seed only. Method: render with 1 and 3 bands, then with
-    // another seed.
-    var one: [64 * 48 * 4]u8 = undefined;
-    var three: [64 * 48 * 4]u8 = undefined;
-    var other: [64 * 48 * 4]u8 = undefined;
+    // Goal: the output depends on the seed only, for any width. Method: render rows that end inside
+    // a vector with 1 and 3 threads, then with another seed.
+    var one: [60 * 45 * 4]u8 = undefined;
+    var three: [60 * 45 * 4]u8 = undefined;
+    var other: [60 * 45 * 4]u8 = undefined;
     try render_test_preview(0, 1, &one);
     try render_test_preview(2, 1, &three);
     try render_test_preview(2, 2, &other);
