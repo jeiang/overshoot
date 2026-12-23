@@ -1,3 +1,4 @@
+import CoreTransferable
 import ImageIO
 import Photos
 import SwiftUI
@@ -8,7 +9,8 @@ struct GalleryScreen: View {
     let close: () -> Void
     @State private var assets: [PHAsset] = []
     @State private var access: Access = .loading
-    @State private var viewing: Int?
+    /// The local identifier of the photo in the viewer.
+    @State private var viewing: String?
 
     private enum Access { case loading, granted, denied }
 
@@ -35,10 +37,10 @@ struct GalleryScreen: View {
         .statusBarHidden()
         .task { await load() }
         .fullScreenCover(isPresented: Binding(get: { viewing != nil }, set: { if !$0 { viewing = nil } })) {
-            PhotoViewer(assets: $assets, index: viewing ?? 0) { viewing = nil }
+            PhotoViewer(assets: $assets, current: viewing ?? "") { viewing = nil }
         }
-        .onChange(of: viewing) { _, index in
-            if index == nil { Task { await model.loadLastThumbnail() } }
+        .onChange(of: viewing) { _, photo in
+            if photo == nil { Task { await model.loadLastThumbnail() } }
         }
     }
 
@@ -80,8 +82,8 @@ struct GalleryScreen: View {
             let side = (width - CGFloat(columns - 1) * 2) / CGFloat(columns)
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(side), spacing: 2), count: columns), spacing: 2) {
-                    ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { index, asset in
-                        Button { viewing = index } label: { Thumbnail(asset: asset, side: side) }
+                    ForEach(assets, id: \.localIdentifier) { asset in
+                        Button { viewing = asset.localIdentifier } label: { Thumbnail(asset: asset, side: side) }
                             .buttonStyle(.plain)
                             .accessibilityLabel(asset.creationDate.map { DateStamp.text(date: $0, includeTime: true) } ?? "Photo")
                     }
@@ -126,9 +128,9 @@ private struct Thumbnail: View {
 /// Pinch or double-tap zooms; swiping between photos pauses while a photo is zoomed.
 private struct PhotoViewer: View {
     @Binding var assets: [PHAsset]
-    @State var index: Int
+    /// The local identifier of the photo on screen: it stays right when photos come and go.
+    @State var current: String
     let close: () -> Void
-    @State private var shareURL: URL?
     @State private var cameraName = ""
     @State private var zoomed = false
     @Environment(\.openURL) private var openURL
@@ -144,9 +146,10 @@ private struct PhotoViewer: View {
             .padding(.horizontal, 14)
             .frame(height: 48)
             .background(BarBackground())
-            TabView(selection: $index) {
-                ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { offset, asset in
-                    ZoomableImage(asset: asset, zoomed: offset == index ? $zoomed : .constant(false)).tag(offset)
+            TabView(selection: $current) {
+                ForEach(assets, id: \.localIdentifier) { asset in
+                    ZoomableImage(asset: asset, zoomed: asset.localIdentifier == current ? $zoomed : .constant(false))
+                        .tag(asset.localIdentifier)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
@@ -155,10 +158,12 @@ private struct PhotoViewer: View {
             HStack {
                 Button("Back", action: close).buttonStyle(SoftKeyStyle())
                 Spacer()
-                if let shareURL {
-                    ShareLink(item: shareURL) { Image(systemName: "square.and.arrow.up") }
-                        .buttonStyle(SoftKeyStyle())
-                        .accessibilityLabel("Share")
+                if let asset {
+                    ShareLink(item: SharedPhoto(asset: asset), preview: SharePreview(dateText)) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .buttonStyle(SoftKeyStyle())
+                    .accessibilityLabel("Share")
                 }
                 Spacer()
                 // iOS has no public way to open one photo in Photos; this opens the Photos app.
@@ -177,24 +182,19 @@ private struct PhotoViewer: View {
         .background(BarBackground().ignoresSafeArea())
         .foregroundStyle(.white)
         .statusBarHidden()
-        .task(id: index) { await loadDetails() }
+        .task(id: current) { await loadCameraName() }
     }
 
-    private var current: PHAsset? { assets.indices.contains(index) ? assets[index] : nil }
+    private var asset: PHAsset? { assets.first { $0.localIdentifier == current } }
 
     private var dateText: String {
-        guard let date = current?.creationDate else { return "" }
+        guard let date = asset?.creationDate else { return "" }
         return DateStamp.text(date: date, includeTime: true)
     }
 
-    /// Writes the original JPEG to a temporary file for the share sheet and reads its camera.
-    private func loadDetails() async {
-        shareURL = nil
+    private func loadCameraName() async {
         cameraName = ""
-        guard let asset = current, let data = await PhotoLibrary.data(for: asset) else { return }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Overshoot-\(index + 1).jpg")
-        try? data.write(to: url)
-        shareURL = url
+        guard let asset, let data = await PhotoLibrary.data(for: asset), !Task.isCancelled else { return }
         if let source = CGImageSourceCreateWithData(data as CFData, nil),
            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
            let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
@@ -204,14 +204,31 @@ private struct PhotoViewer: View {
     }
 
     private func deleteCurrent() async {
-        guard let asset = current else { return }
+        guard let asset else { return }
         // iOS asks the person to confirm; cancelling throws and leaves the photo.
         guard (try? await PhotoLibrary.delete(asset)) != nil else { return }
-        assets.removeAll { $0.localIdentifier == asset.localIdentifier }
+        guard let index = assets.firstIndex(of: asset) else { return }
+        zoomed = false
+        assets.remove(at: index)
         if assets.isEmpty {
             close()
         } else {
-            index = min(index, assets.count - 1)
+            current = assets[min(index, assets.count - 1)].localIdentifier
+        }
+    }
+}
+
+/// The original JPEG, read only when the share sheet asks for it.
+private struct SharedPhoto: Transferable {
+    let asset: PHAsset
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .jpeg) { photo in
+            guard let data = await PhotoLibrary.data(for: photo.asset) else { throw CocoaError(.fileReadUnknown) }
+            let name = "Overshoot-\(photo.asset.localIdentifier.prefix(8)).jpg"
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            try data.write(to: url)
+            return SentTransferredFile(url)
         }
     }
 }
@@ -222,7 +239,8 @@ private struct ZoomableImage: View {
     let asset: PHAsset
     @Binding var zoomed: Bool
     @State private var image: UIImage?
-    @State private var fullResolution = false
+    /// About 60 MB, so it exists only while the photo is zoomed.
+    @State private var fullImage: UIImage?
     @State private var scale: CGFloat = 1
     @State private var baseScale: CGFloat = 1
     @State private var offset: CGSize = .zero
@@ -236,8 +254,8 @@ private struct ZoomableImage: View {
         GeometryReader { geometry in
             let fitted = fittedSize(in: geometry.size)
             ZStack {
-                if let image {
-                    Image(uiImage: image)
+                if let shown = fullImage ?? image {
+                    Image(uiImage: shown)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .scaleEffect(scale)
@@ -264,15 +282,21 @@ private struct ZoomableImage: View {
                         .allowsHitTesting(false)
                 }
             }
-            .task(id: asset.localIdentifier) {
+            .task(id: geometry.size) {
+                // Before the first layout the size is zero, and Photos answers that with the full image.
+                guard geometry.size.width > 0, geometry.size.height > 0 else { return }
                 let size = CGSize(width: geometry.size.width * displayScale, height: geometry.size.height * displayScale)
-                image = await PhotoLibrary.image(for: asset, size: size, mode: .aspectFit)
+                let fitted = await PhotoLibrary.image(for: asset, size: size, mode: .aspectFit)
+                if !Task.isCancelled { image = fitted }
             }
             .task(id: scale > 1) {
-                guard scale > 1, !fullResolution else { return }
-                fullResolution = true
+                guard scale > 1 else {
+                    fullImage = nil
+                    return
+                }
                 let size = CGSize(width: asset.pixelWidth, height: asset.pixelHeight)
-                if let full = await PhotoLibrary.image(for: asset, size: size, mode: .aspectFit) { image = full }
+                let full = await PhotoLibrary.image(for: asset, size: size, mode: .aspectFit)
+                if !Task.isCancelled { fullImage = full }
             }
             .onDisappear {
                 setScale(1, fitted: fitted, container: geometry.size)

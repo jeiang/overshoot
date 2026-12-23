@@ -133,7 +133,7 @@ final class CameraModel {
 
     /// Reads the newest album photo without prompting for access.
     func loadLastThumbnail() async {
-        guard PhotoLibrary.isAuthorized, let newest = PhotoLibrary.assets().first else {
+        guard PhotoLibrary.isAuthorized, let newest = PhotoLibrary.newest() else {
             lastThumbnail = nil
             return
         }

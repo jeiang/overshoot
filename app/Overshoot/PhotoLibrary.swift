@@ -55,6 +55,11 @@ enum PhotoLibrary {
         if let createdAlbum { UserDefaults.standard.set(createdAlbum.localIdentifier, forKey: albumKey) }
     }
 
+    /// The photo saved last, without listing the whole album.
+    static func newest() -> PHAsset? {
+        album().flatMap { PHAsset.fetchAssets(in: $0, options: nil).lastObject }
+    }
+
     /// The album's photos, newest saved first.
     static func assets() -> [PHAsset] {
         guard let album = album() else { return [] }
