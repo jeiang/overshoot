@@ -12,7 +12,7 @@ pub const Camera = enum(u32) {
     camera_phone = 4,
 };
 
-pub const camera_count: u32 = 5;
+pub const camera_count: u32 = std.enums.values(Camera).len;
 
 /// Adjustments at the six primary and secondary hues, interpolated linearly around the hue circle.
 pub const HueMap = [6]HueAdjust;
@@ -35,6 +35,12 @@ pub const hue_magenta: u32 = 5;
 pub const Profile = struct {
     make: [:0]const u8,
     model: [:0]const u8,
+    /// The name in the app's menu.
+    name: [:0]const u8,
+    /// Short label for the app's status bar; the make alone does not tell the two Canons apart.
+    badge: [:0]const u8,
+    /// The `overshoot-cli render --camera` value.
+    cli_name: [:0]const u8,
     native_width: u32,
     native_height: u32,
     focal_length_mm_wide: f32,
@@ -99,6 +105,9 @@ pub const Profile = struct {
 pub const canon_a3400: Profile = .{
     .make = "Canon",
     .model = "Canon PowerShot A3400 IS",
+    .name = "Canon PowerShot A3400 IS",
+    .badge = "A3400",
+    .cli_name = "canon",
     .native_width = 4608,
     .native_height = 3456,
     .focal_length_mm_wide = 5.0,
@@ -151,6 +160,9 @@ pub const canon_a3400: Profile = .{
 pub const nikon_l11: Profile = .{
     .make = "NIKON",
     .model = "COOLPIX L11",
+    .name = "Nikon Coolpix L11",
+    .badge = "L11",
+    .cli_name = "nikon",
     .native_width = 2816,
     .native_height = 2112,
     .focal_length_mm_wide = 6.2,
@@ -208,6 +220,9 @@ pub const nikon_l11: Profile = .{
 pub const leica_m9: Profile = .{
     .make = "Leica Camera AG",
     .model = "M9 Digital Camera",
+    .name = "Leica M9",
+    .badge = "M9",
+    .cli_name = "leica",
     .native_width = 4608,
     .native_height = 3456,
     .focal_length_mm_wide = 35,
@@ -269,6 +284,9 @@ pub const leica_m9: Profile = .{
 pub const canon_g9: Profile = .{
     .make = "Canon",
     .model = "Canon PowerShot G9",
+    .name = "Canon PowerShot G9",
+    .badge = "G9",
+    .cli_name = "g9",
     .native_width = 4000,
     .native_height = 3000,
     .focal_length_mm_wide = 7.4,
@@ -331,6 +349,9 @@ pub const canon_g9: Profile = .{
 pub const camera_phone: Profile = .{
     .make = "Generic",
     .model = "Camera Phone",
+    .name = "Early camera phone",
+    .badge = "PHONE",
+    .cli_name = "phone",
     .native_width = 2592,
     .native_height = 1944,
     .focal_length_mm_wide = 3.85,
@@ -380,15 +401,17 @@ pub const camera_phone: Profile = .{
     .has_date_stamp = false,
 };
 
-/// Every profile, indexed by `Camera`.
-pub const all = [camera_count]Profile{ canon_a3400, nikon_l11, leica_m9, canon_g9, camera_phone };
+/// Every profile, by camera.
+pub const all: std.EnumArray(Camera, Profile) = .init(.{
+    .canon_a3400 = canon_a3400,
+    .nikon_l11 = nikon_l11,
+    .leica_m9 = leica_m9,
+    .canon_g9 = canon_g9,
+    .camera_phone = camera_phone,
+});
 
 comptime {
-    assert(std.enums.values(Camera).len == camera_count);
-    for (std.enums.values(Camera)) |camera| {
-        assert(std.mem.eql(u8, all[@backingInt(camera)].model, profile_for(camera).model));
-    }
-    for (all) |profile| {
+    for (all.values) |profile| {
         // The tone curve stays monotonic only while the contrast term is below 1.
         assert(@abs(profile.tone_contrast) < 1);
         assert(profile.awb_strength >= 0);
@@ -425,13 +448,7 @@ comptime {
 
 pub fn profile_for(camera: Camera) *const Profile {
     assert(@backingInt(camera) < camera_count);
-    const profile: *const Profile = switch (camera) {
-        .canon_a3400 => &canon_a3400,
-        .nikon_l11 => &nikon_l11,
-        .leica_m9 => &leica_m9,
-        .canon_g9 => &canon_g9,
-        .camera_phone => &camera_phone,
-    };
+    const profile = all.getPtrConst(camera);
     assert(profile.native_width > 0);
     return profile;
 }

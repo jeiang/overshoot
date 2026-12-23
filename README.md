@@ -26,7 +26,7 @@ zig build testflight -Dbuild-number=$(date +%Y%m%d%H%M) -Dasc-key-path=… -Dasc
 
 ## Continuous integration
 
-`.github/workflows/testflight.yml` runs lint and tests on every push and pull request on the `xcode-27` runner. Pull requests also build the app unsigned; pushes to `main` upload a TestFlight build numbered with the UTC time. Repository secrets:
+On the `xcode-27` runner, `.github/workflows/build.yml` lints, tests and builds the app unsigned for every pull request. `.github/workflows/testflight.yml` lints, tests and uploads a TestFlight build numbered with the UTC time for every push to `main`. Repository secrets:
 
 | Secret | Content |
 |---|---|
@@ -34,9 +34,13 @@ zig build testflight -Dbuild-number=$(date +%Y%m%d%H%M) -Dasc-key-path=… -Dasc
 | `PROFILE_BASE64` | Base64 of the "Overshoot App Store CI" provisioning profile |
 | `ASC_KEY_P8_BASE64`, `ASC_KEY_ID`, `ASC_ISSUER_ID` | Base64 of the App Store Connect API key (`.p8`), its key ID and issuer ID |
 
-`overshoot-cli render --camera canon|nikon|leica|g9|phone --input <image> --output <jpg>` renders a photo through the core pipeline; `overshoot-cli stats <image>...` prints the tone statistics used for calibration.
+## Tuning
+
+`overshoot-cli render --camera <camera> --input <image> --output <jpg>` renders a photo through the core pipeline (run `overshoot-cli` without arguments for the cameras); `overshoot-cli stats <image>...` prints the tone statistics used for calibration.
 
 To tune against the app's real RAW-derived input, launch a development build with `xcrun devicectl device process launch --device <udid> co.aidanpinard.overshoot -- -dumpcapture` and take photos. Each capture writes `capture-<time>.f16` (linear RGBA f16 staging input), `.args` (the matching render arguments), `.jpg` and `-preview.png` to the app's Documents. Pull them with `xcrun devicectl device copy from --device <udid> --domain-type appDataContainer --domain-identifier co.aidanpinard.overshoot --source Documents/<file> --destination <file>`, then reproduce the photo with `overshoot-cli render --input-f16 capture-<time>.f16 $(cat capture-<time>.args) --output out.jpg`.
+
+To add a camera, add its `Camera` case, its `Profile` and its line in `all` in `src/profiles.zig`; the app and the CLI pick it up from there.
 
 Zig code follows [`docs/TIGER_STYLE.md`](docs/TIGER_STYLE.md).
 

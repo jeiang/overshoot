@@ -12,10 +12,10 @@ struct Viewfinder: View {
             ZStack {
                 Color.black
                 content(size: geometry.size)
-                if model.state.isLive || isCapturing {
-                    AFFrame(locked: isCapturing)
+                if showsLivePicture {
+                    AFFrame(locked: model.isCapturing)
                 }
-                if isCapturing {
+                if model.isCapturing {
                     Image(systemName: "hourglass")
                         .font(.system(size: 34, weight: .bold))
                         .foregroundStyle(.white)
@@ -24,14 +24,19 @@ struct Viewfinder: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .overlay(alignment: .trailing) {
-                if model.state.isLive { ZoomBar(height: min(180, geometry.size.height * 0.6)) }
+                if showsLivePicture, !model.isCapturing { ZoomBar(height: min(180, geometry.size.height * 0.6)) }
             }
+            .contentShape(Rectangle())
             .gesture(pinch)
+            .onTapGesture { model.dismissReview() }
         }
         .clipped()
     }
 
-    private var isCapturing: Bool { if case .capturing = model.state { true } else { false } }
+    private var showsLivePicture: Bool {
+        guard case .live = model.session else { return false }
+        return model.shot == nil || model.isCapturing
+    }
 
     private var pinch: some Gesture {
         MagnifyGesture()
@@ -45,21 +50,22 @@ struct Viewfinder: View {
     }
 
     @ViewBuilder private func content(size: CGSize) -> some View {
-        switch model.state {
-        case .review(let image):
+        switch (model.shot, model.session) {
+        case (.review(let image), _):
             Image(uiImage: image)
                 .resizable()
                 .interpolation(.medium)
                 .aspectRatio(contentMode: .fit)
-        case .starting:
-            ProgressView().tint(Theme.orange)
-        case .denied:
-            message("Allow camera access in Settings to use Overshoot.")
-        case .noCamera:
-            message("No camera on this device.")
-        case .error(let text):
+        case (.failed(let text), _), (_, .unavailable(let text)):
             message(text)
-        case .live, .capturing:
+        case (_, .denied(let text)):
+            VStack(spacing: 0) {
+                message(text)
+                SettingsButton()
+            }
+        case (_, .starting) where model.previewImage == nil:
+            ProgressView().tint(Theme.orange)
+        case (_, .starting), (_, .live):
             if let image = model.previewImage {
                 let turned = previewRotation != .zero
                 Image(decorative: image, scale: 1)

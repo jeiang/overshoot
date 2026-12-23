@@ -18,6 +18,18 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          # The nixpkgs xcodegen is in no Darwin binary cache and takes minutes to compile.
+          xcodegen = pkgs.stdenvNoCC.mkDerivation {
+            pname = "xcodegen";
+            version = "2.44.1";
+            src = pkgs.fetchzip {
+              url = "https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip";
+              hash = "sha256-NUc7/fmnGhoJxaMKiaTiGhv2aQtpInXFeyB2SWLXd2s=";
+            };
+            installPhase = "mkdir $out && cp -r bin share $out";
+            # Stripping would break the code signature.
+            dontFixup = true;
+          };
         in
         {
           # mkShellNoCC: mkShell exports SDKROOT/DEVELOPER_DIR for the nixpkgs Apple SDK,
@@ -25,7 +37,7 @@
           default = pkgs.mkShellNoCC {
             packages = [
               pkgs.zig_0_17
-              pkgs.xcodegen
+              xcodegen
             ];
             # Zig treats a set NIX_CFLAGS_COMPILE as a Nix build and skips macOS SDK
             # detection, so framework links (ImageIO for overshoot-cli) fail.

@@ -1,55 +1,52 @@
 import Foundation
 import OvershootCore
 
-/// The emulated cameras. Raw values match `overshoot_camera` in `include/overshoot.h`.
-enum Camera: UInt32, CaseIterable {
-    case canonA3400 = 0
-    case nikonL11 = 1
-    case leicaM9 = 2
-    case canonG9 = 3
-    case cameraPhone = 4
+/// An emulated camera: an index into the Zig profiles, which hold every fact about it.
+struct Camera: Hashable {
+    let rawValue: UInt32
 
-    /// Camera facts come only from the Zig profiles.
+    static let all = (0..<overshoot_camera_count()).map(Camera.init)
+
     var info: overshoot_camera_info { overshoot_camera_info_get(rawValue) }
     var hasDateStamp: Bool { info.has_date_stamp != 0 }
     var zoomRatio: Float { info.focal_length_35mm_tele / info.focal_length_35mm_wide }
     var make: String { String(cString: info.make) }
     var model: String { String(cString: info.model) }
-    var displayName: String {
-        switch self {
-        case .canonA3400: "Canon PowerShot A3400 IS"
-        case .nikonL11: "Nikon Coolpix L11"
-        case .leicaM9: "Leica M9"
-        case .canonG9: "Canon PowerShot G9"
-        case .cameraPhone: "Early camera phone"
-        }
-    }
+    var name: String { String(cString: info.name) }
+    var badge: String { String(cString: info.badge) }
+    var cliName: String { String(cString: info.cli_name) }
 
-    /// Short label for the status bar; the make alone does not tell the two Canons apart.
-    var badge: String {
-        switch self {
-        case .canonA3400: "A3400"
-        case .nikonL11: "L11"
-        case .leicaM9: "M9"
-        case .canonG9: "G9"
-        case .cameraPhone: "PHONE"
-        }
-    }
+    var next: Camera { Self.all[(Int(rawValue) + 1) % Self.all.count] }
+}
 
-    /// The `overshoot-cli render --camera` value.
-    var cliName: String {
-        switch self {
-        case .canonA3400: "canon"
-        case .nikonL11: "nikon"
-        case .leicaM9: "leica"
-        case .canonG9: "g9"
-        case .cameraPhone: "phone"
-        }
-    }
-
-    var next: Camera {
-        let all = Camera.allCases
-        return all[(all.firstIndex(of: self)! + 1) % all.count]
+extension overshoot_frame {
+    /// The core asserts its input, so exposure the device reports as missing, zero or not finite
+    /// is passed as unknown; the core then keeps a neutral exposure.
+    init(
+        settings: CaptureSettings,
+        exposureTime: Float?,
+        iso: Float?,
+        aperture: Float?,
+        flashFired: Bool,
+        focalLength35mm: Float,
+        temperature: Float,
+        seed: UInt32
+    ) {
+        let exposure = [exposureTime, iso, aperture].map { $0 ?? 0 }
+        let known = exposure.allSatisfy { $0.isFinite && $0 > 0 }
+        self.init(
+            camera: settings.camera.rawValue,
+            zoom: settings.zoom,
+            metadata_valid: known ? 1 : 0,
+            exposure_time_s: known ? exposure[0] : 0,
+            iso: known ? exposure[1] : 0,
+            aperture: known ? exposure[2] : 0,
+            flash_fired: flashFired ? 1 : 0,
+            // 26 mm is the main camera of the iPhone 16.
+            focal_length_35mm_capture: focalLength35mm.isFinite && focalLength35mm > 0 ? focalLength35mm : 26,
+            temperature_k: temperature.isFinite ? max(0, temperature) : 0,
+            seed: seed
+        )
     }
 }
 
@@ -81,7 +78,7 @@ final class PreviewPipeline {
 }
 
 /// The full-resolution pipeline (about 450 MB). Created at the first capture and released when
-/// the app goes to the background.
+/// the app goes to the background or iOS runs low on memory.
 final class StillPipeline {
     static let queue = DispatchQueue(label: "co.aidanpinard.overshoot.still")
     private static var shared: StillPipeline?

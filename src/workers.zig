@@ -1,4 +1,4 @@
-//! A fixed pool of worker threads that run row bands of one job at a time. `std.Io.Group.async`
+//! A fixed pool of threads that share the row bands of one job at a time. `std.Io.Group.async`
 //! allocates a task per call, which breaks static allocation, so the pool synchronizes with
 //! pthread primitives directly.
 
@@ -6,11 +6,15 @@ const std = @import("std");
 const assert = std.debug.assert;
 const c = std.c;
 
-/// Worker threads besides the caller, which always runs band 0.
+/// Worker threads besides the caller, which runs bands too.
 pub const thread_count_max: u32 = 7;
 
+/// Bands per job, many more than threads: a thread on an efficiency core takes fewer bands
+/// instead of holding up the job, and the split is the same for every thread count.
+pub const band_count: u32 = 64;
+
 pub const Job = struct {
-    function: *const fn (context: *const anyopaque, band_index: u32, band_count: u32) void,
+    function: *const fn (context: *const anyopaque, band_index: u32) void,
     context: *const anyopaque,
 };
 
@@ -21,8 +25,9 @@ pub const Workers = struct {
     threads: [thread_count_max]std.Thread = undefined,
     thread_count: u32 = 0,
     job: ?Job = null,
-    generation: u64 = 0,
-    pending: u32 = 0,
+    /// The next band to hand out; `band_count` when there is none.
+    band_next: u32 = band_count,
+    bands_pending: u32 = 0,
     shutdown: bool = false,
 
     pub fn init(workers: *Workers, thread_count: u32) !void {
@@ -33,7 +38,7 @@ pub const Workers = struct {
             workers.threads[index] = try std.Thread.spawn(
                 .{ .stack_size = 256 * 1024, .allocator = null },
                 worker_loop,
-                .{ workers, @as(u32, @intCast(index)) + 1 },
+                .{workers},
             );
             workers.thread_count += 1;
         }
@@ -42,7 +47,7 @@ pub const Workers = struct {
 
     pub fn deinit(workers: *Workers) void {
         assert(workers.thread_count <= thread_count_max);
-        assert(workers.pending == 0);
+        assert(workers.bands_pending == 0);
         _ = c.pthread_mutex_lock(&workers.mutex);
         workers.shutdown = true;
         _ = c.pthread_cond_broadcast(&workers.wake);
@@ -51,62 +56,54 @@ pub const Workers = struct {
         workers.thread_count = 0;
     }
 
-    /// Runs `job` with one band per thread and returns when every band is done.
+    /// Runs every band of `job` and returns when the last one is done.
     pub fn run(workers: *Workers, job: Job) void {
+        _ = c.pthread_mutex_lock(&workers.mutex);
         assert(workers.job == null);
         assert(!workers.shutdown);
-        const band_count = workers.thread_count + 1;
-        _ = c.pthread_mutex_lock(&workers.mutex);
         workers.job = job;
-        workers.generation += 1;
-        workers.pending = workers.thread_count;
+        workers.band_next = 0;
+        workers.bands_pending = band_count;
         _ = c.pthread_cond_broadcast(&workers.wake);
-        _ = c.pthread_mutex_unlock(&workers.mutex);
-
-        job.function(job.context, 0, band_count);
-
-        _ = c.pthread_mutex_lock(&workers.mutex);
-        while (workers.pending > 0) _ = c.pthread_cond_wait(&workers.done, &workers.mutex);
+        while (workers.band_next < band_count) workers.run_band();
+        while (workers.bands_pending > 0) _ = c.pthread_cond_wait(&workers.done, &workers.mutex);
         workers.job = null;
         _ = c.pthread_mutex_unlock(&workers.mutex);
-        assert(workers.pending == 0);
+    }
+
+    /// Takes the next band and runs it. The caller holds the mutex, which is released only while
+    /// the band runs.
+    fn run_band(workers: *Workers) void {
+        assert(workers.band_next < band_count);
+        const job = workers.job.?;
+        const band_index = workers.band_next;
+        workers.band_next += 1;
+        _ = c.pthread_mutex_unlock(&workers.mutex);
+        job.function(job.context, band_index);
+        _ = c.pthread_mutex_lock(&workers.mutex);
+        assert(workers.bands_pending > 0);
+        workers.bands_pending -= 1;
+        if (workers.bands_pending == 0) _ = c.pthread_cond_signal(&workers.done);
     }
 };
 
-fn worker_loop(workers: *Workers, band_index: u32) void {
-    assert(band_index >= 1);
-    assert(band_index <= thread_count_max);
-    var generation_seen: u64 = 0;
-    // An event loop: it runs until shutdown, waiting for the next job generation.
-    while (true) {
-        _ = c.pthread_mutex_lock(&workers.mutex);
-        while (!workers.shutdown and workers.generation == generation_seen) {
+fn worker_loop(workers: *Workers) void {
+    _ = c.pthread_mutex_lock(&workers.mutex);
+    // An event loop: it runs until shutdown, waiting for bands to hand out.
+    while (!workers.shutdown) {
+        if (workers.band_next < band_count) {
+            workers.run_band();
+        } else {
             _ = c.pthread_cond_wait(&workers.wake, &workers.mutex);
         }
-        if (workers.shutdown) {
-            _ = c.pthread_mutex_unlock(&workers.mutex);
-            break;
-        }
-        generation_seen = workers.generation;
-        const job = workers.job.?;
-        const band_count = workers.thread_count + 1;
-        _ = c.pthread_mutex_unlock(&workers.mutex);
-
-        job.function(job.context, band_index, band_count);
-
-        _ = c.pthread_mutex_lock(&workers.mutex);
-        assert(workers.pending > 0);
-        workers.pending -= 1;
-        if (workers.pending == 0) _ = c.pthread_cond_broadcast(&workers.done);
-        _ = c.pthread_mutex_unlock(&workers.mutex);
     }
-    assert(workers.shutdown);
+    assert(workers.bands_pending == 0);
+    _ = c.pthread_mutex_unlock(&workers.mutex);
 }
 
 pub const Rows = struct { begin: u32, end: u32 };
 
-pub fn band_rows(band_index: u32, band_count: u32, height: u32) Rows {
-    assert(band_count >= 1);
+pub fn band_rows(band_index: u32, height: u32) Rows {
     assert(band_index < band_count);
     const begin: u32 = @intCast(@divFloor(@as(u64, height) * band_index, band_count));
     const end: u32 = @intCast(@divFloor(@as(u64, height) * (band_index + 1), band_count));
@@ -118,17 +115,17 @@ pub fn band_rows(band_index: u32, band_count: u32, height: u32) Rows {
 const VisitTest = struct {
     counts: []std.atomic.Value(u32),
 
-    fn visit(context: *const anyopaque, band_index: u32, band_count: u32) void {
+    fn visit(context: *const anyopaque, band_index: u32) void {
         const visit_test: *const VisitTest = @ptrCast(@alignCast(context));
         const height: u32 = @intCast(visit_test.counts.len);
-        const rows = band_rows(band_index, band_count, height);
+        const rows = band_rows(band_index, height);
         for (rows.begin..rows.end) |row| _ = visit_test.counts[row].fetchAdd(1, .monotonic);
     }
 };
 
 test "workers: every row is visited exactly once" {
-    // Goal: bands cover the rows without gaps or overlap. Method: count visits with 0, 2, 6
-    // worker threads (1, 3 and 7 bands including the caller).
+    // Goal: bands cover the rows without gaps or overlap. Method: count visits with 0, 2 and 6
+    // worker threads besides the caller.
     var counts: [1000]std.atomic.Value(u32) = undefined;
     for ([_]u32{ 0, 2, 6 }) |thread_count| {
         for (&counts) |*count| count.* = .init(0);

@@ -7,16 +7,29 @@ const assert = std.debug.assert;
 pub const kernel_radius_max: u32 = 32;
 pub const Kernel = [2 * kernel_radius_max + 1]f32;
 
-const lanes = 8;
-const V = @Vector(lanes, f32);
+/// Pixels per vector. Hot loops work on whole vectors and fall back to one pixel at a time where
+/// a tap would leave the row.
+pub const lanes = 8;
+pub const V = @Vector(lanes, f32);
+pub const U = @Vector(lanes, u32);
+
+/// Pixel centres of the first vector of a row: 0.5, 1.5, ...
+pub const pixel_centres: V = std.simd.iota(f32, lanes) + splat(0.5);
+
+pub fn splat(value: f32) V {
+    return @splat(value);
+}
+
+/// A blur with a smaller sigma is a copy.
+pub const sigma_px_min: f32 = 0.3;
 
 /// Fills `kernel` with a normalized Gaussian and returns its radius, `ceil(3 * sigma)` capped at
-/// 32. A sigma below 0.3 gives radius 0 and the kernel `{1}`, which is a copy.
+/// 32. A sigma below `sigma_px_min` gives radius 0 and the kernel `{1}`, which is a copy.
 pub fn gaussian_kernel(sigma_px: f32, kernel: *Kernel) u32 {
     assert(std.math.isFinite(sigma_px));
     assert(sigma_px >= 0);
     kernel.* = @splat(0);
-    if (sigma_px < 0.3) {
+    if (sigma_px < sigma_px_min) {
         kernel[0] = 1;
         return 0;
     }
@@ -46,26 +59,41 @@ pub fn blur_rows_horizontal(
     assert(@as(usize, row_end) * width <= source.len);
     assert(@as(usize, row_end) * width <= target.len);
     assert(radius <= kernel_radius_max);
-    const w: i64 = width;
-    const r: i64 = radius;
+    const weights = kernel[0 .. 2 * radius + 1];
     for (row_begin..row_end) |y| {
         const row = source[y * width ..][0..width];
         const out = target[y * width ..][0..width];
-        for (0..width) |x| {
-            var sum: f32 = 0;
-            const xi: i64 = @intCast(x);
-            if (xi >= r and xi + r < w) {
-                const window = row[x - radius ..][0 .. 2 * radius + 1];
-                for (window, kernel[0 .. 2 * radius + 1]) |value, weight| sum += value * weight;
-            } else {
-                for (0..2 * radius + 1) |k| {
-                    const sx = std.math.clamp(xi + @as(i64, @intCast(k)) - r, 0, w - 1);
-                    sum += row[@intCast(sx)] * kernel[k];
+        var x: u32 = 0;
+        while (x < width) {
+            if (x >= radius and x + lanes + radius <= width) {
+                const window = row[x - radius ..][0 .. lanes + 2 * radius];
+                var sum = splat(0);
+                for (weights, 0..) |weight, k| {
+                    const values: V = window[k..][0..lanes].*;
+                    sum += values * splat(weight);
                 }
+                out[x..][0..lanes].* = sum;
+                x += lanes;
+            } else {
+                out[x] = blur_clamped(row, x, weights);
+                x += 1;
             }
-            out[x] = sum;
         }
     }
+}
+
+/// One horizontal blur output whose taps clamp to the ends of the row.
+fn blur_clamped(row: []const f32, x: u32, weights: []const f32) f32 {
+    assert(x < row.len);
+    assert(weights.len % 2 == 1);
+    const radius: i64 = @intCast(weights.len / 2);
+    const last: i64 = @intCast(row.len - 1);
+    var sum: f32 = 0;
+    for (weights, 0..) |weight, k| {
+        const column = std.math.clamp(@as(i64, x) + @as(i64, @intCast(k)) - radius, 0, last);
+        sum += row[@intCast(column)] * weight;
+    }
+    return sum;
 }
 
 /// When set, the vertical pass writes `lerp(original[x], blurred, r^2)`, where `r` is the
@@ -124,10 +152,18 @@ fn blend_radial_row(original: []const f32, out: []f32, width: u32, height: u32, 
     const half_diagonal_squared = half_w * half_w + half_h * half_h;
     const dy = @as(f32, @floatFromInt(y)) + 0.5 - half_h;
     const row = original[@as(usize, y) * width ..][0..width];
-    for (out, row, 0..) |*value, base, x| {
+    var x: u32 = 0;
+    while (x + lanes <= width) : (x += lanes) {
+        const dx = splat(@floatFromInt(x)) + pixel_centres - splat(half_w);
+        const weight = (dx * dx + splat(dy * dy)) / splat(half_diagonal_squared);
+        const base: V = row[x..][0..lanes].*;
+        const blurred: V = out[x..][0..lanes].*;
+        out[x..][0..lanes].* = base + (blurred - base) * weight;
+    }
+    while (x < width) : (x += 1) {
         const dx = @as(f32, @floatFromInt(x)) + 0.5 - half_w;
         const weight = (dx * dx + dy * dy) / half_diagonal_squared;
-        value.* = base + (value.* - base) * weight;
+        out[x] = row[x] + (out[x] - row[x]) * weight;
     }
 }
 
@@ -146,79 +182,148 @@ pub fn sigma_filter_rows(
     assert(@as(usize, height) * width <= source.len);
     assert(@as(usize, height) * width <= target.len);
     assert(threshold >= 0);
-    const w: i64 = width;
-    const h: i64 = height;
     for (row_begin..row_end) |y| {
-        for (0..width) |x| {
-            const centre = source[y * width + x];
-            var sum: f32 = 0;
-            var count: f32 = 0;
-            for (0..5) |dy| {
-                const sy = std.math.clamp(@as(i64, @intCast(y + dy)) - 2, 0, h - 1);
-                const row = source[@as(usize, @intCast(sy)) * width ..][0..width];
-                for (0..5) |dx| {
-                    const sx = std.math.clamp(@as(i64, @intCast(x + dx)) - 2, 0, w - 1);
-                    const value = row[@intCast(sx)];
-                    const near: f32 = @floatFromInt(@intFromBool(@abs(value - centre) <=
-                        threshold));
-                    sum += value * near;
-                    count += near;
-                }
+        var rows: [5][]const f32 = undefined;
+        for (&rows, 0..) |*row, dy| {
+            const line = @min(@max(y + dy, 2) - 2, height - 1);
+            row.* = source[line * width ..][0..width];
+        }
+        const out = target[y * width ..][0..width];
+        var x: u32 = 0;
+        while (x < width) {
+            if (x >= 2 and x + lanes + 2 <= width) {
+                out[x..][0..lanes].* = sigma_mean(&rows, x, threshold);
+                x += lanes;
+            } else {
+                out[x] = sigma_mean_clamped(&rows, x, threshold);
+                x += 1;
             }
-            assert(count >= 1);
-            target[y * width + x] = sum / count;
         }
     }
 }
 
-/// Bilinear sample at continuous coordinates where pixel centres sit at `i + 0.5`.
-pub fn sample_bilinear(plane: []const f32, width: u32, height: u32, x: f32, y: f32) f32 {
-    assert(width > 0);
-    assert(height > 0);
-    const fx = std.math.clamp(x - 0.5, 0, @as(f32, @floatFromInt(width - 1)));
-    const fy = std.math.clamp(y - 0.5, 0, @as(f32, @floatFromInt(height - 1)));
-    const x0: u32 = @intFromFloat(fx);
-    const y0: u32 = @intFromFloat(fy);
-    const x1 = @min(x0 + 1, width - 1);
-    const y1 = @min(y0 + 1, height - 1);
-    const tx = fx - @as(f32, @floatFromInt(x0));
-    const ty = fy - @as(f32, @floatFromInt(y0));
-    const row0 = plane[@as(usize, y0) * width ..];
-    const row1 = plane[@as(usize, y1) * width ..];
-    const top = row0[x0] + (row0[x1] - row0[x0]) * tx;
-    const bottom = row1[x0] + (row1[x1] - row1[x0]) * tx;
-    return top + (bottom - top) * ty;
+fn sigma_mean(rows: *const [5][]const f32, x: u32, threshold: f32) V {
+    assert(x >= 2);
+    assert(x + lanes + 2 <= rows[2].len);
+    const centre: V = rows[2][x..][0..lanes].*;
+    var sum = splat(0);
+    var count = splat(0);
+    for (rows) |row| {
+        const window = row[x - 2 ..][0 .. lanes + 4];
+        inline for (0..5) |dx| {
+            const value: V = window[dx..][0..lanes].*;
+            const near = @abs(value - centre) <= splat(threshold);
+            sum += @select(f32, near, value, splat(0));
+            count += @select(f32, near, splat(1), splat(0));
+        }
+    }
+    return sum / count;
 }
 
-fn mix32(value: u32) u32 {
+/// One sigma filter output whose columns clamp to the ends of the rows.
+fn sigma_mean_clamped(rows: *const [5][]const f32, x: u32, threshold: f32) f32 {
+    const last = rows[2].len - 1;
+    assert(x <= last);
+    const centre = rows[2][x];
+    var sum: f32 = 0;
+    var count: f32 = 0;
+    for (rows) |row| {
+        for (0..5) |dx| {
+            const value = row[@min(@max(x + dx, 2) - 2, last)];
+            if (@abs(value - centre) <= threshold) {
+                sum += value;
+                count += 1;
+            }
+        }
+    }
+    assert(count >= 1);
+    return sum / count;
+}
+
+/// Adds `weight` times row `y` of the plane, sampled bilinearly at a constant offset and clamped
+/// to the edges, to `out`.
+pub fn add_shifted_row(
+    plane: []const f32,
+    out: []f32,
+    height: u32,
+    y: u32,
+    shift: [2]f32,
+    weight: f32,
+) void {
+    const width: i32 = @intCast(out.len);
+    assert(plane.len == out.len * height);
+    assert(y < height);
+    assert(@abs(shift[0]) < @as(f32, @floatFromInt(width)));
+    assert(@abs(shift[1]) < @as(f32, @floatFromInt(height)));
+    const column: i32 = @intFromFloat(@floor(shift[0]));
+    const line = @as(i32, @intCast(y)) + @as(i32, @intFromFloat(@floor(shift[1])));
+    const tx = shift[0] - @floor(shift[0]);
+    const ty = shift[1] - @floor(shift[1]);
+    const line_last: i32 = @intCast(height - 1);
+    const line_0: usize = @intCast(std.math.clamp(line, 0, line_last));
+    const line_1: usize = @intCast(std.math.clamp(line + 1, 0, line_last));
+    const rows = [2][]const f32{
+        plane[line_0 * out.len ..][0..out.len],
+        plane[line_1 * out.len ..][0..out.len],
+    };
+    const taps = [2][2]f32{
+        .{ weight * (1 - ty) * (1 - tx), weight * (1 - ty) * tx },
+        .{ weight * ty * (1 - tx), weight * ty * tx },
+    };
+    var x: i32 = 0;
+    while (x < width) {
+        // Whole vectors while both taps of every lane stay inside the row.
+        if (x + column >= 0 and x + @max(column + 1, 0) + lanes <= width) {
+            const from: usize = @intCast(x + column);
+            var sum: V = out[@intCast(x)..][0..lanes].*;
+            for (rows, taps) |row, tap| {
+                sum += @as(V, row[from..][0..lanes].*) * splat(tap[0]);
+                sum += @as(V, row[from + 1 ..][0..lanes].*) * splat(tap[1]);
+            }
+            out[@intCast(x)..][0..lanes].* = sum;
+            x += lanes;
+        } else {
+            const from: usize = @intCast(std.math.clamp(x + column, 0, width - 1));
+            const next: usize = @intCast(std.math.clamp(x + column + 1, 0, width - 1));
+            for (rows, taps) |row, tap| {
+                out[@intCast(x)] += row[from] * tap[0] + row[next] * tap[1];
+            }
+            x += 1;
+        }
+    }
+}
+
+fn mix32(value: U) U {
     var h = value;
-    h ^= h >> 16;
-    h *%= 0x7feb352d;
-    h ^= h >> 15;
-    h *%= 0x846ca68b;
-    h ^= h >> 16;
+    h ^= h >> @splat(16);
+    h *%= @splat(0x7feb352d);
+    h ^= h >> @splat(15);
+    h *%= @splat(0x846ca68b);
+    h ^= h >> @splat(16);
     return h;
 }
 
 /// Deterministic per-pixel hash, so band layout and thread count cannot change the output.
-pub fn noise_hash(seed: u32, x: u32, y: u32, channel: u32) u32 {
-    var h = mix32(seed +% 0x9e3779b9);
-    h = mix32(h ^ (x *% 0x85ebca6b));
-    h = mix32(h ^ (y *% 0xc2b2ae35));
-    h = mix32(h ^ (channel *% 0x27d4eb2f));
-    return h;
+/// `noise_channel` derives one independent stream per channel from it.
+pub fn noise_position(seed: u32, x: U, y: u32) U {
+    const column = mix32(mix32(@splat(seed +% 0x9e3779b9)) ^ (x *% @as(U, @splat(0x85ebca6b))));
+    return mix32(column ^ @as(U, @splat(y *% 0xc2b2ae35)));
+}
+
+pub fn noise_channel(position: U, channel: u32) U {
+    return mix32(position ^ @as(U, @splat(channel *% 0x27d4eb2f)));
 }
 
 /// Approximately standard normal: Irwin-Hall sum of the four hash bytes as uniforms.
-pub fn normal_approx(h: u32) f32 {
-    var sum: f32 = 0;
-    inline for (0..4) |index| {
-        const byte: u8 = @truncate(h >> (index * 8));
-        sum += (@as(f32, @floatFromInt(byte)) + 0.5) / 256;
-    }
-    const result = (sum - 2) * std.math.sqrt(3.0);
-    assert(result >= -3.47);
-    assert(result <= 3.47);
+pub fn normal_approx(h: U) V {
+    const byte: U = @splat(0xff);
+    const sum = (h & byte) + ((h >> @splat(8)) & byte) + ((h >> @splat(16)) & byte) +
+        (h >> @splat(24));
+    // Each byte stands for `(byte + 0.5) / 256`; the sum of four is exact in f32.
+    const uniforms = (@as(V, @floatFromInt(sum)) + splat(2)) / splat(256);
+    const result = (uniforms - splat(2)) * splat(std.math.sqrt(3.0));
+    assert(@reduce(.Min, result) >= -3.47);
+    assert(@reduce(.Max, result) <= 3.47);
     return result;
 }
 

@@ -2,39 +2,45 @@ import AVFoundation
 import CoreImage
 import ImageIO
 import OvershootCore
-import Photos
 import UIKit
 import UniformTypeIdentifiers
 import os
 
+enum StillError: String, Error {
+    case memory = "Close other apps and try again"
+    case unreadable = "Cannot read the photo"
+    case encoding = "Cannot encode the photo"
+}
+
 /// Turns one `AVCapturePhoto` into the emulated camera's JPEG and saves it. Runs on
 /// `StillPipeline.queue`.
 enum StillRenderer {
-    private static let context = CIContext(options: [
-        .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!,
-    ])
+    private static let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+    private static let context = CIContext(options: [.workingColorSpace: linear])
 
-    static func render(
+    /// A finished photo that is not saved yet.
+    struct Still {
+        let image: CGImage
+        /// Upright, and no larger than the viewfinder needs.
+        let display: UIImage
+        let properties: [CFString: Any]
+        let dump: String?
+    }
+
+    static func develop(
         photo: AVCapturePhoto,
         settings: CaptureSettings,
+        date: Date,
         orientation: Int,
         previewFocalLength35mm: Float
-    ) -> CameraState {
+    ) throws -> Still {
         dispatchPrecondition(condition: .onQueue(StillPipeline.queue))
-        guard let pipeline = StillPipeline.acquire() else { return .error("Close other apps and try again") }
-        guard let (image, temperature) = decode(photo) else { return .error("Cannot read the photo") }
+        guard let pipeline = StillPipeline.acquire() else { throw StillError.memory }
+        guard let (image, temperature) = decode(photo) else { throw StillError.unreadable }
         let width = Int(image.extent.width)
         let height = Int(image.extent.height)
         let staging = pipeline.staging(width: width, height: height)
-        context.render(
-            image,
-            toBitmap: staging,
-            rowBytes: width * 8,
-            bounds: image.extent,
-            format: .RGBAh,
-            colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-        )
-        let clockDate = settings.cameraClockDate
+        try render(image, into: staging, width: width, height: height)
         var frame = makeFrame(photo: photo, settings: settings, temperature: temperature, previewFocalLength35mm: previewFocalLength35mm)
         let dump = CaptureDump.writeInput(staging: staging, width: width, height: height, frame: frame)
         let start = Date()
@@ -43,30 +49,51 @@ enum StillRenderer {
         let outputWidth = Int(result.output_width)
         let outputHeight = Int(result.output_height)
         guard let bitmap = RGBAImage.context(width: outputWidth, height: outputHeight), let data = bitmap.data else {
-            return .error("Close other apps and try again")
+            throw StillError.memory
         }
         data.copyMemory(from: result.output_rgba, byteCount: outputWidth * outputHeight * 4)
         if settings.camera.hasDateStamp, settings.dateStamp != .off {
-            DateStamp.draw(in: bitmap, date: clockDate, includeTime: settings.dateStamp == .dateTime, orientation: orientation)
+            DateStamp.draw(in: bitmap, date: date, includeTime: settings.dateStamp == .dateTime, orientation: orientation)
         }
-        guard let cgImage = bitmap.makeImage() else { return .error("Close other apps and try again") }
+        guard let cgImage = bitmap.makeImage() else { throw StillError.memory }
         let properties = PhotoMetadata.properties(
             camera: settings.camera,
             result: result,
             orientation: orientation,
-            date: clockDate,
+            date: date,
             flashMode: settings.flash,
             flashFired: photo.resolvedSettings.isFlashEnabled
         )
-        guard let jpeg = encodeJPEG(cgImage, quality: CGFloat(settings.camera.info.jpeg_quality), properties: properties) else {
-            return .error("Cannot encode the photo")
+        let upright = UIImage(cgImage: cgImage, scale: 1, orientation: uiOrientation(exif: orientation))
+        let scale = 1600 / max(upright.size.width, upright.size.height)
+        let size = CGSize(width: upright.size.width * scale, height: upright.size.height * scale)
+        return Still(image: cgImage, display: upright.preparingThumbnail(of: size) ?? upright, properties: properties, dump: dump)
+    }
+
+    static func save(_ still: Still, settings: CaptureSettings, date: Date) throws {
+        guard let jpeg = encodeJPEG(still.image, quality: CGFloat(settings.camera.info.jpeg_quality), properties: still.properties) else {
+            throw StillError.encoding
         }
-        CaptureDump.writeOutput(name: dump, jpeg: jpeg)
-        var saves = [jpeg]
-        if settings.facebookCopy, let copy = facebookCopy(of: jpeg) { saves.append(copy) }
-        if let failure = save(saves, date: clockDate) { return failure }
-        let display = UIImage(cgImage: cgImage, scale: 1, orientation: uiOrientation(exif: orientation))
-        return .review(display)
+        CaptureDump.writeOutput(name: still.dump, jpeg: jpeg)
+        var photos = [jpeg]
+        if settings.facebookCopy, let copy = facebookCopy(of: jpeg) { photos.append(copy) }
+        try PhotoLibrary.save(photos, date: date)
+    }
+
+    /// Fills the staging buffer. iOS rejects GPU work from the background, so a GPU render counts only
+    /// when it began and ended in the foreground; otherwise the CPU renders.
+    private static func render(_ image: CIImage, into staging: UnsafeMutableRawPointer, width: Int, height: Int) throws {
+        let destination = CIRenderDestination(bitmapData: staging, width: width, height: height, bytesPerRow: width * 8, format: .RGBAh)
+        destination.colorSpace = linear
+        // Flipped puts the top row first in memory.
+        destination.isFlipped = true
+        func render(with context: CIContext) throws {
+            _ = try context.startTask(toRender: image, to: destination).waitUntilCompleted()
+        }
+        func inForeground() -> Bool { DispatchQueue.main.sync { UIApplication.shared.applicationState != .background } }
+        if inForeground(), (try? render(with: context)) != nil, inForeground() { return }
+        Logger.capture.info("rendering on the CPU")
+        try render(with: CIContext(options: [.workingColorSpace: linear, .useSoftwareRenderer: true]))
     }
 
     /// Linear-light image in sensor orientation at most 4032x3024 and exactly 4:3, with the
@@ -133,17 +160,14 @@ enum StillRenderer {
         let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue
         let aperture = (exif[kCGImagePropertyExifFNumber as String] as? NSNumber)?.floatValue
         let focal = (exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] as? NSNumber)?.floatValue
-        let valid = exposure != nil && iso != nil && aperture != nil
         return overshoot_frame(
-            camera: settings.camera.rawValue,
-            zoom: settings.zoom,
-            metadata_valid: valid ? 1 : 0,
-            exposure_time_s: exposure ?? 0,
-            iso: iso ?? 0,
-            aperture: aperture ?? 0,
-            flash_fired: photo.resolvedSettings.isFlashEnabled ? 1 : 0,
-            focal_length_35mm_capture: focal.flatMap { $0 > 0 ? $0 : nil } ?? previewFocalLength35mm,
-            temperature_k: max(0, temperature.isFinite ? temperature : 0),
+            settings: settings,
+            exposureTime: exposure,
+            iso: iso,
+            aperture: aperture,
+            flashFired: photo.resolvedSettings.isFlashEnabled,
+            focalLength35mm: focal.flatMap { $0 > 0 ? $0 : nil } ?? previewFocalLength35mm,
+            temperature: temperature,
             seed: UInt32(truncatingIfNeeded: Int64(photo.timestamp.value))
         )
     }
@@ -171,22 +195,6 @@ enum StillRenderer {
         ]
         guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         return encodeJPEG(thumbnail, quality: 0.85, properties: [:])
-    }
-
-    /// Returns the error state, or nil when every photo was saved.
-    private static func save(_ photos: [Data], date: Date) -> CameraState? {
-        let semaphore = DispatchSemaphore(value: 0)
-        var status = PHAuthorizationStatus.notDetermined
-        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status = $0; semaphore.signal() }
-        semaphore.wait()
-        guard status == .authorized || status == .limited else { return .error("Allow Photos access in Settings to save photos") }
-        do {
-            try PhotoLibrary.save(photos, date: date)
-        } catch {
-            Logger.capture.error("save failed: \(error.localizedDescription)")
-            return .error("Cannot save the photo")
-        }
-        return nil
     }
 
     private static func uiOrientation(exif: Int) -> UIImage.Orientation {

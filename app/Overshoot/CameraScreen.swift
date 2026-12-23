@@ -6,21 +6,28 @@ import UIKit
 /// viewfinder, soft-key column. The menu opens over the viewfinder; the gallery covers the screen.
 struct CameraScreen: View {
     @Environment(CameraModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     @State private var menuOpen = false
     @State private var galleryOpen = false
     @State private var previewRotation = Angle.zero
+
+    /// The gallery covers the viewfinder, so the camera rests while it is open.
+    private var viewfinderVisible: Bool { scenePhase != .background && !galleryOpen }
 
     var body: some View {
         GeometryReader { geometry in
             let landscape = geometry.size.width > geometry.size.height
             Group {
                 if landscape {
+                    // The picture runs under the home indicator to the bottom edge.
+                    let height = geometry.size.height + geometry.safeAreaInsets.bottom
                     HStack(spacing: 0) {
                         StatusBar(vertical: true)
                         Viewfinder(previewRotation: previewRotation)
-                            .frame(width: geometry.size.height * 4 / 3, height: geometry.size.height)
+                            .frame(width: height * 4 / 3, height: height)
                         SoftKeyBar(vertical: true, openGallery: openGallery, openMenu: openMenu)
                     }
+                    .frame(height: height)
                 } else {
                     VStack(spacing: 0) {
                         StatusBar(vertical: false).frame(height: 48)
@@ -36,7 +43,6 @@ struct CameraScreen: View {
                         Color.black.opacity(0.4).ignoresSafeArea().onTapGesture { menuOpen = false }
                         MenuPanel { menuOpen = false }
                             .frame(maxWidth: 440)
-                            .fixedSize(horizontal: false, vertical: true)
                             .padding(16)
                     }
                 }
@@ -55,6 +61,9 @@ struct CameraScreen: View {
         .fullScreenCover(isPresented: $galleryOpen) {
             GalleryScreen { galleryOpen = false }
                 .environment(model)
+        }
+        .onChange(of: viewfinderVisible, initial: true) { _, visible in
+            if visible { model.capture.start() } else { model.capture.stop() }
         }
         .task { await model.loadLastThumbnail() }
     }

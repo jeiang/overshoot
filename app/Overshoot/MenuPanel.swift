@@ -4,6 +4,7 @@ import SwiftUI
 /// selected row lit by the orange highlight bar.
 struct MenuPanel: View {
     @Environment(CameraModel.self) private var model
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     let close: () -> Void
     @State private var tab: Tab = .camera
     @State private var pickedDate = Date()
@@ -44,15 +45,20 @@ struct MenuPanel: View {
                 }
             }
             .padding(6)
-            Text(tab.title)
-                .font(Theme.font(17))
-                .foregroundStyle(Theme.orange)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+            // A phone in landscape has no room for the title and five cameras.
+            if verticalSizeClass != .compact {
+                Text(tab.title)
+                    .font(Theme.font(17))
+                    .foregroundStyle(Theme.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+            }
             Rectangle().fill(.white.opacity(0.15)).frame(height: 1)
-            VStack(spacing: 4) { rows }
-                .padding(6)
+            ViewThatFits(in: .vertical) {
+                VStack(spacing: 4) { rows }.padding(6)
+                ScrollView { VStack(spacing: 4) { rows }.padding(6) }
+            }
             Rectangle().fill(.white.opacity(0.15)).frame(height: 1)
             HStack {
                 Spacer()
@@ -79,8 +85,8 @@ struct MenuPanel: View {
     @ViewBuilder private var rows: some View {
         switch tab {
         case .camera:
-            ForEach(Camera.allCases, id: \.self) { camera in
-                row(camera.displayName, selected: model.camera == camera) { model.camera = camera }
+            ForEach(Camera.all, id: \.self) { camera in
+                row(camera.name, selected: model.camera == camera) { model.camera = camera }
             }
         case .stamp:
             row("Off", selected: model.dateStamp == .off) { model.dateStamp = .off }

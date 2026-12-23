@@ -5,17 +5,13 @@
 
 typedef struct overshoot_pipeline overshoot_pipeline;
 
-typedef enum {
-    OVERSHOOT_CAMERA_CANON_A3400 = 0,
-    OVERSHOOT_CAMERA_NIKON_L11 = 1,
-    OVERSHOOT_CAMERA_LEICA_M9 = 2,
-    OVERSHOOT_CAMERA_CANON_G9 = 3,
-    OVERSHOOT_CAMERA_PHONE = 4,
-} overshoot_camera;
-
+/* Cameras are the values 0 .. overshoot_camera_count() - 1; src/profiles.zig defines them. */
 typedef struct {
     const char *make;
     const char *model;
+    const char *name;
+    const char *badge;
+    const char *cli_name;
     uint32_t native_width;
     uint32_t native_height;
     float jpeg_quality;
@@ -58,6 +54,7 @@ typedef struct {
     const uint8_t *output_rgba;
 } overshoot_result;
 
+uint32_t overshoot_camera_count(void);
 overshoot_camera_info overshoot_camera_info_get(uint32_t camera);
 overshoot_pipeline *overshoot_preview_create(uint32_t output_width, uint32_t output_height, uint32_t thread_count);
 overshoot_pipeline *overshoot_still_create(uint32_t thread_count);
