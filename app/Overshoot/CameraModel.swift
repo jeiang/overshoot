@@ -135,6 +135,10 @@ final class CameraModel {
         shot = result
         reviewEnd?.cancel()
         reviewEnd = Task {
+            // iOS cancels a capture when the app is left, so a failure waits for someone to see it.
+            if case .failed = result, UIApplication.shared.applicationState != .active {
+                for await _ in NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification) { break }
+            }
             try? await Task.sleep(for: .seconds(2))
             if !Task.isCancelled { shot = nil }
         }

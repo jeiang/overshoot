@@ -297,7 +297,7 @@ extension CaptureService: AVCapturePhotoCaptureDelegate {
             guard let shot = shots.removeValue(forKey: resolvedSettings.uniqueID) else { return }
             Logger.capture.error("capture failed: \(error?.localizedDescription ?? "no photo")")
             if !wanted { updateRunning() }
-            finish(.failed("Capture failed"))
+            finish(.failed("The last photo was not taken"))
             end(shot.backgroundTime)
         }
     }
