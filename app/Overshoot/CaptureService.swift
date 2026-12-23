@@ -118,9 +118,11 @@ final class CaptureService: NSObject {
         if let dimensions = capped ?? largest { photoOutput.maxPhotoDimensions = dimensions }
     }
 
+    /// Equivalents compare diagonals: a 4:3 frame with the 43.27 mm diagonal of 35 mm film is
+    /// 34.6 mm wide.
     private func focalLength35mm(_ device: AVCaptureDevice) -> Float {
         let halfAngle = Double(device.activeFormat.videoFieldOfView) / 2 * .pi / 180
-        return Float(18 / tan(halfAngle))
+        return Float(17.3 / tan(halfAngle))
     }
 
     func capturePhoto() {
