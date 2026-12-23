@@ -35,7 +35,7 @@ struct GalleryScreen: View {
         .background(BarBackground().ignoresSafeArea())
         .foregroundStyle(.white)
         .statusBarHidden()
-        .task { await load() }
+        .task(id: model.photosSaved) { await load() }
         .fullScreenCover(isPresented: Binding(get: { viewing != nil }, set: { if !$0 { viewing = nil } })) {
             PhotoViewer(assets: $assets, current: viewing ?? "") { viewing = nil }
         }
@@ -65,10 +65,7 @@ struct GalleryScreen: View {
             VStack(spacing: 16) {
                 Text("Allow Photos access to see your photos here.")
                     .multilineTextAlignment(.center)
-                Button("Open Settings") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                }
-                .buttonStyle(SoftKeyStyle())
+                SettingsButton()
             }
             .font(Theme.font(16))
             .padding(24)

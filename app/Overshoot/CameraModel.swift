@@ -19,16 +19,20 @@ enum DateStampMode: String, CaseIterable {
     case off, date, dateTime
 }
 
-enum CameraState {
+/// What the viewfinder shows while no photo is on its way.
+enum SessionState {
     case starting
     case live
+    /// Access is missing; the message says what to allow in Settings.
+    case denied(String)
+    case unavailable(String)
+}
+
+/// A photo on its way. It covers the live picture until its review ends.
+enum ShotState {
     case capturing
     case review(UIImage)
-    case denied
-    case noCamera
-    case error(String)
-
-    var isLive: Bool { if case .live = self { true } else { false } }
+    case failed(String)
 }
 
 /// Settings the capture queues read; copied under a lock because they change on the main thread.
@@ -80,17 +84,17 @@ final class CameraModel {
             publishSettings()
         }
     }
-    var state: CameraState = .starting {
-        didSet {
-            if case .review(let image) = state { makeThumbnail(of: image) }
-        }
-    }
+    var session: SessionState = .starting
+    private(set) var shot: ShotState?
+    /// Grows with every saved photo; what shows the album or the free space refreshes on it.
+    private(set) var photosSaved = 0
     var previewImage: CGImage?
     var zoomBarVisibleUntil = Date.distantPast
     /// The newest photo in the Overshoot album, shown on the gallery key.
     var lastThumbnail: UIImage?
 
     @ObservationIgnored let capture = CaptureService()
+    @ObservationIgnored private var reviewEnd: Task<Void, Never>?
 
     var cameraClockDate: Date { Date().addingTimeInterval(clockOffsetSeconds) }
 
@@ -116,19 +120,37 @@ final class CameraModel {
         ))
     }
 
+    var isCapturing: Bool { if case .capturing = shot { true } else { false } }
+
+    /// Takes a photo. A review on screen gives way to it, as on a real compact.
     func shutter() {
-        guard state.isLive else { return }
-        state = .capturing
+        guard case .live = session, !isCapturing else { return }
+        reviewEnd?.cancel()
+        shot = .capturing
         capture.capturePhoto()
     }
 
-    private func makeThumbnail(of image: UIImage) {
+    /// Shows the finished photo, or what went wrong, for 2 s: the compacts' default review time.
+    func finish(_ result: ShotState) {
+        shot = result
+        reviewEnd?.cancel()
+        reviewEnd = Task {
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { shot = nil }
+        }
+    }
+
+    func dismissReview() {
+        guard !isCapturing else { return }
+        reviewEnd?.cancel()
+        shot = nil
+    }
+
+    func photoSaved(_ image: UIImage) {
+        photosSaved += 1
         let scale = 160 / max(image.size.width, image.size.height)
         let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        Task.detached(priority: .utility) {
-            let thumbnail = await image.byPreparingThumbnail(ofSize: size)
-            await MainActor.run { self.lastThumbnail = thumbnail }
-        }
+        Task { lastThumbnail = await image.byPreparingThumbnail(ofSize: size) }
     }
 
     /// Reads the newest album photo without prompting for access.

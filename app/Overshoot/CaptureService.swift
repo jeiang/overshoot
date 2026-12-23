@@ -4,9 +4,9 @@ import OvershootCore
 import UIKit
 import os
 
-/// Owns the capture session, runs the live preview through the core pipeline, and starts still
-/// captures.
-final class CaptureService: NSObject {
+/// Owns the capture session, runs the live preview through the core pipeline, and takes photos.
+/// Session state belongs to `sessionQueue`; what other queues share is behind locks.
+final class CaptureService: NSObject, @unchecked Sendable {
     weak var model: CameraModel?
 
     private let session = AVCaptureSession()
@@ -19,16 +19,21 @@ final class CaptureService: NSObject {
     private let settingsLock = OSAllocatedUnfairLock(initialState: CaptureSettings())
     private let pausedLock = OSAllocatedUnfairLock(initialState: false)
     private var configured = false
+    /// Whether the viewfinder is on screen.
+    private var wanted = false
     private var frameCounter: UInt32 = 0
     /// The emulated camera's auto-flash decision for the latest preview frame. Auto flash follows
     /// it instead of the iPhone's own decision, which rarely fires in rooms a compact would light.
     private let flashNeeded = OSAllocatedUnfairLock(initialState: false)
-    private var pendingCapture: PendingCapture?
+    /// Photos the camera has not delivered yet, by the unique ID of their settings.
+    private var shots: [Int64: Shot] = [:]
 
-    private struct PendingCapture {
+    private struct Shot {
         let settings: CaptureSettings
+        let date: Date
         let orientation: Int
         let previewFocalLength35mm: Float
+        let backgroundTime: BackgroundTime
     }
 
     func update(settings: CaptureSettings) {
@@ -43,46 +48,66 @@ final class CaptureService: NSObject {
     }
 
     func start() {
-        sessionQueue.async { [self] in
-            if !configured {
-                guard configure() else { return }
-                configurePhotoDimensions()
-                configured = true
+        sessionQueue.async { [self] in wanted = true }
+        Task {
+            guard await authorize() else { return }
+            sessionQueue.async { [self] in
+                if !configured { configured = configure() }
+                updateRunning()
             }
-            if !session.isRunning { session.startRunning() }
-            publish(.live)
         }
     }
 
     func stop() {
+        // Until the session runs again the shutter has nothing to take a photo with.
+        publish(.starting)
         sessionQueue.async { [self] in
-            if session.isRunning { session.stopRunning() }
+            wanted = false
+            updateRunning()
         }
     }
 
-    private func publish(_ state: CameraState) {
-        DispatchQueue.main.async { [weak self] in self?.model?.state = state }
+    /// Runs the session while it is wanted, and until every photo taken is delivered.
+    private func updateRunning() {
+        guard configured else { return }
+        if wanted {
+            if !session.isRunning { session.startRunning() }
+            publish(session.isRunning ? .live : .unavailable("The camera is not available right now"))
+        } else if shots.isEmpty, session.isRunning {
+            session.stopRunning()
+        }
+    }
+
+    private func publish(_ state: SessionState) {
+        DispatchQueue.main.async { [weak self] in self?.model?.session = state }
+    }
+
+    /// Asks for camera and Photos access on first use, before a photo depends on them. Returns
+    /// false after publishing what is missing.
+    private func authorize() async -> Bool {
+        guard AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil else {
+            publish(.unavailable("No camera on this device."))
+            return false
+        }
+        guard await AVCaptureDevice.requestAccess(for: .video) else {
+            publish(.denied("Allow camera access in Settings to use Overshoot."))
+            return false
+        }
+        guard await PhotoLibrary.authorize() else {
+            publish(.denied("Allow Photos access in Settings to save your photos."))
+            return false
+        }
+        return true
     }
 
     /// Returns false after publishing the reason the camera cannot run.
     private func configure() -> Bool {
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
-            publish(.noCamera)
-            return false
-        }
-        let semaphore = DispatchSemaphore(value: 0)
-        var granted = false
-        AVCaptureDevice.requestAccess(for: .video) { granted = $0; semaphore.signal() }
-        semaphore.wait()
-        guard granted else {
-            publish(.denied)
-            return false
-        }
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else { return false }
         session.beginConfiguration()
-        defer { session.commitConfiguration() }
         session.sessionPreset = .photo
         guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
-            publish(.error("Cannot open the camera"))
+            session.commitConfiguration()
+            publish(.unavailable("Cannot open the camera"))
             return false
         }
         session.addInput(input)
@@ -93,7 +118,8 @@ final class CaptureService: NSObject {
         videoOutput.deliversPreviewSizedOutputBuffers = true
         videoOutput.setSampleBufferDelegate(self, queue: preview.queue)
         guard session.canAddOutput(videoOutput), session.canAddOutput(photoOutput) else {
-            publish(.error("Cannot configure the camera"))
+            session.commitConfiguration()
+            publish(.unavailable("Cannot configure the camera"))
             return false
         }
         session.addOutput(videoOutput)
@@ -103,19 +129,54 @@ final class CaptureService: NSObject {
             // Stabilization crops the field of view; the photo has none.
             if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
         }
+        session.commitConfiguration()
         self.device = device
         rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        configurePhotoOutput(device)
+        observeSession()
         return true
     }
 
     /// Runs after commitConfiguration: the preset picks the active format at commit, and the
     /// photo output rejects dimensions that format does not support.
-    private func configurePhotoDimensions() {
-        guard let device else { return }
+    private func configurePhotoOutput(_ device: AVCaptureDevice) {
         let supported = device.activeFormat.supportedMaxPhotoDimensions
         let largest = supported.max { $0.width * $0.height < $1.width * $1.height }
         let capped = supported.first { $0.width == 4032 && $0.height == 3024 }
         if let dimensions = capped ?? largest { photoOutput.maxPhotoDimensions = dimensions }
+        // Allocates the RAW buffers now instead of at the first photo.
+        photoOutput.setPreparedPhotoSettingsArray([makePhotoSettings()]) { _, _ in }
+    }
+
+    private func observeSession() {
+        let center = NotificationCenter.default
+        center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: nil) { [weak self] note in
+            let reason = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int).flatMap(AVCaptureSession.InterruptionReason.init)
+            // Leaving the foreground is not worth a message: nobody sees it, and it would flash on return.
+            if reason != .videoDeviceNotAvailableInBackground { self?.publish(.unavailable("The camera is not available right now")) }
+        }
+        center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: nil) { [weak self] _ in
+            self?.sessionQueue.async { self?.updateRunning() }
+        }
+        center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] note in
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError
+            Logger.capture.error("session failed: \(error?.localizedDescription ?? "unknown")")
+            if error?.code == .mediaServicesWereReset {
+                self?.sessionQueue.async { self?.updateRunning() }
+            } else {
+                self?.publish(.unavailable("The camera stopped. Leave Overshoot and come back to try again."))
+            }
+        }
+    }
+
+    private func makePhotoSettings() -> AVCapturePhotoSettings {
+        if let raw = photoOutput.availableRawPhotoPixelFormatTypes.first(where: AVCapturePhotoOutput.isBayerRAWPixelFormat) {
+            return AVCapturePhotoSettings(rawPixelFormatType: raw)
+        }
+        let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+        settings.photoQualityPrioritization = .speed
+        settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
+        return settings
     }
 
     /// Equivalents compare diagonals: a 4:3 frame with the 43.27 mm diagonal of 35 mm film is
@@ -125,23 +186,19 @@ final class CaptureService: NSObject {
         return Float(17.3 / tan(halfAngle))
     }
 
-    func capturePhoto() {
+    @MainActor func capturePhoto() {
+        let date = settings.cameraClockDate
+        let backgroundTime = BackgroundTime()
         sessionQueue.async { [self] in
             // Without a live connection, as during an interruption, capturePhoto throws an exception.
             guard let device, session.isRunning, photoOutput.connection(with: .video)?.isActive == true else {
-                finish(.error("The camera is not available right now"))
+                finish(.failed("The camera is not available right now"))
+                end(backgroundTime)
                 return
             }
             paused = true
             let settings = self.settings
-            let photoSettings: AVCapturePhotoSettings
-            if let raw = photoOutput.availableRawPhotoPixelFormatTypes.first(where: AVCapturePhotoOutput.isBayerRAWPixelFormat) {
-                photoSettings = AVCapturePhotoSettings(rawPixelFormatType: raw)
-            } else {
-                photoSettings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
-                photoSettings.photoQualityPrioritization = .speed
-                photoSettings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
-            }
+            let photoSettings = makePhotoSettings()
             let flash: AVCaptureDevice.FlashMode = switch settings.flash {
             case .auto: flashNeeded.withLock { $0 } ? .on : .off
             case .on: .on
@@ -149,10 +206,12 @@ final class CaptureService: NSObject {
             }
             if photoOutput.supportedFlashModes.contains(flash) { photoSettings.flashMode = flash }
             let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
-            pendingCapture = PendingCapture(
+            shots[photoSettings.uniqueID] = Shot(
                 settings: settings,
+                date: date,
                 orientation: Self.exifOrientation(angle: angle),
-                previewFocalLength35mm: focalLength35mm(device)
+                previewFocalLength35mm: focalLength35mm(device),
+                backgroundTime: backgroundTime
             )
             photoOutput.capturePhoto(with: photoSettings, delegate: self)
         }
@@ -167,9 +226,10 @@ final class CaptureService: NSObject {
         }
     }
 
-    /// Called by the still renderer when the review period ends or the capture failed.
-    func resumePreview() {
+    /// Shows the result and lets the live picture run again.
+    private func finish(_ result: ShotState) {
         paused = false
+        DispatchQueue.main.async { [weak self] in self?.model?.finish(result) }
     }
 }
 
@@ -221,39 +281,71 @@ extension CaptureService: AVCaptureVideoDataOutputSampleBufferDelegate {
 
 extension CaptureService: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        // Without the photo, didFinishCaptureFor reports the failure.
+        guard error == nil else { return }
         sessionQueue.async { [self] in
-            guard let pending = pendingCapture else { return }
-            pendingCapture = nil
-            if let error {
-                Logger.capture.error("capture failed: \(error.localizedDescription)")
-                finish(.error("Capture failed"))
-                return
-            }
-            StillPipeline.queue.async { [self] in
-                let outcome = StillRenderer.render(
-                    photo: photo,
-                    settings: pending.settings,
-                    orientation: pending.orientation,
-                    previewFocalLength35mm: pending.previewFocalLength35mm
-                )
-                finish(outcome)
-            }
+            guard let shot = shots.removeValue(forKey: photo.resolvedSettings.uniqueID) else { return }
+            // The gallery may be open and waiting for this photo to rest the camera.
+            if !wanted { updateRunning() }
+            StillPipeline.queue.async { [self] in develop(photo, shot) }
         }
     }
 
-    private func finish(_ outcome: CameraState) {
-        publish(outcome)
-        let delay: Double = if case .review = outcome { 2.0 } else { 2.5 }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            self.resumePreview()
-            if let model = self.model, !model.state.isLive {
-                switch model.state {
-                case .review, .error, .capturing: model.state = .live
-                default: break
-                }
-            }
+    /// Always the last callback of a capture: a shot still waiting here has no photo.
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        sessionQueue.async { [self] in
+            guard let shot = shots.removeValue(forKey: resolvedSettings.uniqueID) else { return }
+            Logger.capture.error("capture failed: \(error?.localizedDescription ?? "no photo")")
+            if !wanted { updateRunning() }
+            finish(.failed("Capture failed"))
+            end(shot.backgroundTime)
         }
+    }
+
+    /// Lets iOS suspend the app again, without the memory a photo finished in the background took.
+    private func end(_ backgroundTime: BackgroundTime) {
+        DispatchQueue.main.async {
+            if UIApplication.shared.applicationState == .background { StillPipeline.release() }
+            backgroundTime.end()
+        }
+    }
+
+    /// Runs on `StillPipeline.queue`. The review starts before the photo is encoded and saved.
+    private func develop(_ photo: AVCapturePhoto, _ shot: Shot) {
+        defer { end(shot.backgroundTime) }
+        do {
+            let still = try StillRenderer.develop(
+                photo: photo,
+                settings: shot.settings,
+                date: shot.date,
+                orientation: shot.orientation,
+                previewFocalLength35mm: shot.previewFocalLength35mm
+            )
+            let display = still.display
+            finish(.review(display))
+            try StillRenderer.save(still, settings: shot.settings, date: shot.date)
+            DispatchQueue.main.async { [weak self] in self?.model?.photoSaved(display) }
+        } catch {
+            Logger.capture.error("photo failed: \(error)")
+            finish(.failed((error as? StillError)?.rawValue ?? "Cannot save the photo"))
+        }
+    }
+}
+
+/// Lets a photo be finished and saved after the app leaves the foreground. iOS terminates an app that
+/// keeps the time past its limit, so running out ends it too.
+@MainActor
+final class BackgroundTime {
+    private var task = UIBackgroundTaskIdentifier.invalid
+
+    init() {
+        task = UIApplication.shared.beginBackgroundTask(withName: "Save photo") { [weak self] in self?.end() }
+    }
+
+    func end() {
+        guard task != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(task)
+        task = .invalid
     }
 }
 

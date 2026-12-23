@@ -78,7 +78,7 @@ final class PreviewPipeline {
 }
 
 /// The full-resolution pipeline (about 450 MB). Created at the first capture and released when
-/// the app goes to the background.
+/// the app goes to the background or iOS runs low on memory.
 final class StillPipeline {
     static let queue = DispatchQueue(label: "co.aidanpinard.overshoot.still")
     private static var shared: StillPipeline?

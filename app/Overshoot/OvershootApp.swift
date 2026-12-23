@@ -10,17 +10,12 @@ struct OvershootApp: App {
             CameraScreen()
                 .environment(model)
                 .statusBarHidden()
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    StillPipeline.release()
+                }
         }
         .onChange(of: scenePhase) { _, phase in
-            switch phase {
-            case .background:
-                model.capture.stop()
-                StillPipeline.release()
-            case .active:
-                model.capture.start()
-            default:
-                break
-            }
+            if phase == .background { StillPipeline.release() }
         }
     }
 }

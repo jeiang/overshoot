@@ -41,6 +41,16 @@ struct SoftKeyStyle: ButtonStyle {
     }
 }
 
+/// Opens this app's page in Settings.
+struct SettingsButton: View {
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Button("Open Settings") { openURL(URL(string: UIApplication.openSettingsURLString)!) }
+            .buttonStyle(SoftKeyStyle())
+    }
+}
+
 /// The selected row or tab of a menu: the orange gradient bar with dark text.
 struct HighlightRow: ViewModifier {
     let selected: Bool
