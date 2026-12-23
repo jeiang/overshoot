@@ -8,16 +8,25 @@ const image_io = @import("image_io.zig");
 const profiles = overshoot.profiles;
 const pipeline_module = overshoot.pipeline;
 
+/// The `--camera` values: "canon|nikon|...".
+const camera_names = names: {
+    var names: []const u8 = "";
+    for (profiles.all.values) |profile| {
+        names = names ++ (if (names.len == 0) "" else "|") ++ profile.cli_name;
+    }
+    break :names names;
+};
+
 const usage =
     \\usage:
-    \\  overshoot-cli render --camera canon|nikon|leica|g9|phone --input <image> --output <jpg>
+    \\  overshoot-cli render --camera <camera> --input <image> --output <jpg>
     \\      [--facebook <jpg>] [--zoom 0..1] [--exposure-time S --iso N --aperture F]
     \\      [--focal-length-35mm-capture MM] [--temperature K] [--flash] [--seed N]
     \\  --input-f16 <file> --width W --height H replaces --input with a linear RGBA f16
     \\      staging dump from the app (launched with -dumpcapture).
     \\  overshoot-cli stats <image>...
-    \\
-;
+    \\  <camera> is
+++ " " ++ camera_names ++ "\n";
 
 const thread_count: u32 = 5;
 
@@ -77,6 +86,14 @@ fn parse_float(flag: []const u8, value: []const u8, min: f32, max: f32) f32 {
     return parsed;
 }
 
+fn parse_camera(value: []const u8) profiles.Camera {
+    assert(camera_names.len > 0);
+    for (std.enums.values(profiles.Camera)) |camera| {
+        if (std.mem.eql(u8, value, profiles.profile_for(camera).cli_name)) return camera;
+    }
+    fail("--camera must be " ++ camera_names ++ ", not {s}", .{value});
+}
+
 fn parse_render(arguments: []const [:0]const u8) RenderOptions {
     var options: RenderOptions = .{};
     var index: usize = 0;
@@ -90,17 +107,7 @@ fn parse_render(arguments: []const [:0]const u8) RenderOptions {
         if (index >= arguments.len) fail("{s} needs a value", .{flag});
         const value = arguments[index];
         if (std.mem.eql(u8, flag, "--camera")) {
-            if (std.mem.eql(u8, value, "canon")) {
-                options.camera = .canon_a3400;
-            } else if (std.mem.eql(u8, value, "nikon")) {
-                options.camera = .nikon_l11;
-            } else if (std.mem.eql(u8, value, "leica")) {
-                options.camera = .leica_m9;
-            } else if (std.mem.eql(u8, value, "g9")) {
-                options.camera = .canon_g9;
-            } else if (std.mem.eql(u8, value, "phone")) {
-                options.camera = .camera_phone;
-            } else fail("--camera must be canon, nikon, leica, g9 or phone, not {s}", .{value});
+            options.camera = parse_camera(value);
         } else if (std.mem.eql(u8, flag, "--input")) {
             options.input = value;
         } else if (std.mem.eql(u8, flag, "--input-f16")) {

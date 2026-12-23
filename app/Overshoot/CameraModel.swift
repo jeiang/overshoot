@@ -33,7 +33,7 @@ enum CameraState {
 
 /// Settings the capture queues read; copied under a lock because they change on the main thread.
 struct CaptureSettings {
-    var camera: Camera = .canonA3400
+    var camera = Camera.all[0]
     var zoom: Float = 0
     var flash: FlashMode = .auto
     var dateStamp: DateStampMode = .date
@@ -96,7 +96,7 @@ final class CameraModel {
 
     init() {
         let defaults = Self.defaults
-        camera = Camera(rawValue: UInt32(defaults.integer(forKey: "camera"))) ?? .canonA3400
+        camera = Camera.all.first { Int($0.rawValue) == defaults.integer(forKey: "camera") } ?? Camera.all[0]
         dateStamp = DateStampMode(rawValue: defaults.string(forKey: "dateStamp") ?? "") ?? .date
         clockOffsetSeconds = defaults.double(forKey: "clockOffsetSeconds")
         facebookCopy = defaults.bool(forKey: "facebookCopy")

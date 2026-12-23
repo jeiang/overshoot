@@ -1,56 +1,22 @@
 import Foundation
 import OvershootCore
 
-/// The emulated cameras. Raw values match `overshoot_camera` in `include/overshoot.h`.
-enum Camera: UInt32, CaseIterable {
-    case canonA3400 = 0
-    case nikonL11 = 1
-    case leicaM9 = 2
-    case canonG9 = 3
-    case cameraPhone = 4
+/// An emulated camera: an index into the Zig profiles, which hold every fact about it.
+struct Camera: Hashable {
+    let rawValue: UInt32
 
-    /// Camera facts come only from the Zig profiles.
+    static let all = (0..<overshoot_camera_count()).map(Camera.init)
+
     var info: overshoot_camera_info { overshoot_camera_info_get(rawValue) }
     var hasDateStamp: Bool { info.has_date_stamp != 0 }
     var zoomRatio: Float { info.focal_length_35mm_tele / info.focal_length_35mm_wide }
     var make: String { String(cString: info.make) }
     var model: String { String(cString: info.model) }
-    var displayName: String {
-        switch self {
-        case .canonA3400: "Canon PowerShot A3400 IS"
-        case .nikonL11: "Nikon Coolpix L11"
-        case .leicaM9: "Leica M9"
-        case .canonG9: "Canon PowerShot G9"
-        case .cameraPhone: "Early camera phone"
-        }
-    }
+    var name: String { String(cString: info.name) }
+    var badge: String { String(cString: info.badge) }
+    var cliName: String { String(cString: info.cli_name) }
 
-    /// Short label for the status bar; the make alone does not tell the two Canons apart.
-    var badge: String {
-        switch self {
-        case .canonA3400: "A3400"
-        case .nikonL11: "L11"
-        case .leicaM9: "M9"
-        case .canonG9: "G9"
-        case .cameraPhone: "PHONE"
-        }
-    }
-
-    /// The `overshoot-cli render --camera` value.
-    var cliName: String {
-        switch self {
-        case .canonA3400: "canon"
-        case .nikonL11: "nikon"
-        case .leicaM9: "leica"
-        case .canonG9: "g9"
-        case .cameraPhone: "phone"
-        }
-    }
-
-    var next: Camera {
-        let all = Camera.allCases
-        return all[(all.firstIndex(of: self)! + 1) % all.count]
-    }
+    var next: Camera { Self.all[(Int(rawValue) + 1) % Self.all.count] }
 }
 
 extension overshoot_frame {

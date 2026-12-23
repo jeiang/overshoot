@@ -23,6 +23,9 @@ fn panic_abort(message: []const u8, first_trace_address: ?usize) noreturn {
 const CameraInfo = extern struct {
     make: [*:0]const u8,
     model: [*:0]const u8,
+    name: [*:0]const u8,
+    badge: [*:0]const u8,
+    cli_name: [*:0]const u8,
     native_width: u32,
     native_height: u32,
     jpeg_quality: f32,
@@ -73,12 +76,20 @@ fn camera_from(value: u32) profiles.Camera {
     return camera;
 }
 
+/// Cameras are the values below this count.
+export fn overshoot_camera_count() u32 {
+    return profiles.camera_count;
+}
+
 export fn overshoot_camera_info_get(camera: u32) CameraInfo {
     const profile = profiles.profile_for(camera_from(camera));
     assert(profile.make.len > 0);
     return .{
         .make = profile.make.ptr,
         .model = profile.model.ptr,
+        .name = profile.name.ptr,
+        .badge = profile.badge.ptr,
+        .cli_name = profile.cli_name.ptr,
         .native_width = profile.native_width,
         .native_height = profile.native_height,
         .jpeg_quality = profile.jpeg_quality,

@@ -36,7 +36,7 @@ const bloom_scale: u32 = 8;
 
 comptime {
     assert(lanes == bloom_scale);
-    for (profiles.all) |profile| {
+    for (profiles.all.values) |profile| {
         assert(profile.native_width % lanes == 0);
         assert(profile.native_width <= still_width_max);
         assert(profile.native_height <= still_height_max);
@@ -1164,7 +1164,7 @@ fn to_bytes(values: V) @Vector(lanes, u8) {
 
 test "tone lut: monotonic from the black lift to 1" {
     // Goal: the tone curve never inverts. Method: build each profile's LUT and scan it.
-    for (&profiles.all) |*profile| {
+    for (&profiles.all.values) |*profile| {
         var lut: [tone_lut_size]f32 = undefined;
         build_tone_lut(profile, &lut);
         try std.testing.expectEqual(profile.tone_black_lift, lut[0]);

@@ -18,7 +18,7 @@ struct StatusBar: View {
                     Text(model.camera.badge)
                 }
             }
-            .accessibilityLabel("Camera: \(model.camera.displayName). Tap to switch.")
+            .accessibilityLabel("Camera: \(model.camera.name). Tap to switch.")
             Button { model.flash = model.flash.next } label: { FlashIcon(mode: model.flash) }
                 .accessibilityLabel("Flash \(model.flash.rawValue)")
             if model.camera.hasDateStamp, model.dateStamp != .off {

@@ -79,8 +79,8 @@ struct MenuPanel: View {
     @ViewBuilder private var rows: some View {
         switch tab {
         case .camera:
-            ForEach(Camera.allCases, id: \.self) { camera in
-                row(camera.displayName, selected: model.camera == camera) { model.camera = camera }
+            ForEach(Camera.all, id: \.self) { camera in
+                row(camera.name, selected: model.camera == camera) { model.camera = camera }
             }
         case .stamp:
             row("Off", selected: model.dateStamp == .off) { model.dateStamp = .off }
