@@ -159,14 +159,13 @@ final class CaptureService: NSObject, @unchecked Sendable {
     }
 
     /// The emulated cameras gave the whole picture one tone curve; the iPhone gives each part its own.
-    /// Runs after commitConfiguration: a new format resets it.
+    /// Runs after every commitConfiguration: a new format resets it.
     private func useOneToneCurve(_ device: AVCaptureDevice) {
-        guard device.activeFormat.isGlobalToneMappingSupported, (try? device.lockForConfiguration()) != nil else {
-            Logger.capture.notice("the live picture keeps the iPhone's local tone mapping")
-            return
+        if device.activeFormat.isGlobalToneMappingSupported, (try? device.lockForConfiguration()) != nil {
+            device.isGlobalToneMappingEnabled = true
+            device.unlockForConfiguration()
         }
-        device.isGlobalToneMappingEnabled = true
-        device.unlockForConfiguration()
+        Logger.capture.notice("one tone curve: \(device.isGlobalToneMappingEnabled)")
     }
 
     /// Runs after commitConfiguration: the preset picks the active format at commit, and the
@@ -244,6 +243,7 @@ final class CaptureService: NSObject, @unchecked Sendable {
                 let settings = settings
                 setMicrophone(on: allowed && settings.movies)
                 setFrameRate(settings.movies ? settings.camera.info.movie_frames_per_second : nil)
+                if let device { useOneToneCurve(device) }
                 let hasMicrophone = microphone != nil
                 DispatchQueue.main.async { [weak self] in self?.model?.hasMicrophone = hasMicrophone }
             }
