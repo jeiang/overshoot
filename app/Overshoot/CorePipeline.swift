@@ -52,33 +52,6 @@ extension overshoot_frame {
     }
 }
 
-/// The live viewfinder pipeline: 480x640 portrait output, created once at app start.
-final class PreviewPipeline {
-    static let width: UInt32 = 480
-    static let height: UInt32 = 640
-
-    let queue = DispatchQueue(label: "co.aidanpinard.overshoot.preview")
-    private let pipeline: OpaquePointer
-
-    init() {
-        guard let pipeline = overshoot_preview_create(Self.width, Self.height, 2) else {
-            // 3 MB failing means the device cannot run the app at all.
-            fatalError("overshoot_preview_create failed")
-        }
-        self.pipeline = pipeline
-    }
-
-    deinit { overshoot_pipeline_destroy(pipeline) }
-
-    /// Call on `queue` only. The result's pixels are valid until the next call.
-    func process(_ source: inout overshoot_source_bgra8, _ frame: inout overshoot_frame) -> overshoot_result {
-        dispatchPrecondition(condition: .onQueue(queue))
-        var result = overshoot_result()
-        overshoot_preview_process(pipeline, &source, &frame, &result)
-        return result
-    }
-}
-
 /// The full-resolution pipeline (about 450 MB). Created for a photo, kept for the next one of a
 /// burst, and released after 30 idle seconds, in the background or when iOS runs low on memory.
 final class StillPipeline {

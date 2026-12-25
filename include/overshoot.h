@@ -42,6 +42,52 @@ typedef struct {
     float exposure_time_s;
     /* 1 when the emulated camera's auto flash would fire for this frame. */
     uint32_t flash_needed;
+} overshoot_exposure;
+
+/* Field for field the structs in src/look.zig, which explains them. */
+typedef struct {
+    uint32_t source_width;
+    uint32_t source_height;
+    uint32_t output_width;
+    uint32_t output_height;
+    uint32_t supersample;
+    float crop;
+    float distortion_k1;
+    float chromatic_aberration;
+} overshoot_geometry;
+
+typedef struct {
+    overshoot_geometry geometry;
+    float blur_sigma_px_center;
+    float blur_sigma_px_corner_added;
+    float gain;
+    float flare_add[3];
+    float bloom_threshold;
+    float bloom_strength;
+    float bloom_sigma_px;
+    float vignette_r2[3];
+    float vignette_r4[3];
+    float smear[3];
+    float white_balance[3];
+    float hue_map[6][3];
+    float saturation;
+    float tone_black_clip;
+    float tone_contrast;
+    float tone_mid;
+    float tone_black_lift;
+    float nr_luma_threshold;
+    float nr_chroma_sigma_px;
+    float sharpen_amount;
+    float sharpen_sigma_px;
+    float noise_luma;
+    float noise_luma_cell_px;
+    float noise_chroma;
+    float noise_chroma_cell_px;
+    uint32_t seed;
+} overshoot_look;
+
+typedef struct {
+    overshoot_exposure exposure;
     uint32_t output_width;
     uint32_t output_height;
     uint8_t *output_rgba;
@@ -63,6 +109,10 @@ float overshoot_camera_zoom_ratio(uint32_t camera, float zoom);
 overshoot_pipeline *overshoot_preview_create(uint32_t output_width, uint32_t output_height, uint32_t thread_count);
 overshoot_pipeline *overshoot_still_create(uint32_t thread_count);
 void overshoot_pipeline_destroy(overshoot_pipeline *pipeline);
+/* Meters a frame and gives the look that the GPU viewfinder renders in a box of this size. */
+overshoot_exposure overshoot_preview_look(const overshoot_source_bgra8 *source, const overshoot_frame *frame,
+                                          uint32_t width_max, uint32_t height_max, overshoot_look *look);
+/* The same picture from the CPU, which `zig build compare` holds the GPU's to. */
 void overshoot_preview_process(overshoot_pipeline *pipeline, const overshoot_source_bgra8 *source,
                                const overshoot_frame *frame, overshoot_result *result);
 void *overshoot_still_staging(overshoot_pipeline *pipeline, uint32_t width, uint32_t height);

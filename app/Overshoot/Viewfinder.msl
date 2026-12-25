@@ -1,0 +1,309 @@
+// The viewfinder's passes: the ones src/pipeline.zig runs on the CPU, for the GPU. The app compiles
+// this file when it starts, and `zig build compare` holds it to the CPU's pictures.
+
+#include <metal_stdlib>
+using namespace metal;
+
+// Field for field the structs in src/look.zig, which explains them.
+struct Geometry {
+    uint source_width;
+    uint source_height;
+    uint output_width;
+    uint output_height;
+    uint supersample;
+    float crop;
+    float distortion_k1;
+    float chromatic_aberration;
+};
+
+struct Look {
+    Geometry geometry;
+    float blur_sigma_px_center;
+    float blur_sigma_px_corner_added;
+    float gain;
+    float flare_add[3];
+    float bloom_threshold;
+    float bloom_strength;
+    float bloom_sigma_px;
+    float vignette_r2[3];
+    float vignette_r4[3];
+    float smear[3];
+    float white_balance[3];
+    float hue_map[6][3];
+    float saturation;
+    float tone_black_clip;
+    float tone_contrast;
+    float tone_mid;
+    float tone_black_lift;
+    float nr_luma_threshold;
+    float nr_chroma_sigma_px;
+    float sharpen_amount;
+    float sharpen_sigma_px;
+    float noise_luma;
+    float noise_luma_cell_px;
+    float noise_chroma;
+    float noise_chroma_cell_px;
+    uint seed;
+};
+
+static_assert(sizeof(Look) == 61 * 4, "Look must match src/look.zig");
+
+constant uint bloom_scale = 8;
+
+static float3 vector(constant float (&values)[3]) { return float3(values[0], values[1], values[2]); }
+
+static float2 output_size(constant Look &look) {
+    return float2(look.geometry.output_width, look.geometry.output_height);
+}
+
+/// 0 in the centre, 1 in the corners.
+static float radius_squared(constant Look &look, uint2 position) {
+    const float2 half_size = output_size(look) / 2;
+    const float2 offset = float2(position) + 0.5 - half_size;
+    return dot(offset, offset) / dot(half_size, half_size);
+}
+
+kernel void remap(
+    texture2d<float, access::sample> source [[texture(0)]],
+    texture2d<float, access::write> target [[texture(1)]],
+    constant Look &look [[buffer(0)]],
+    uint2 position [[thread_position_in_grid]]
+) {
+    constexpr sampler bilinear(coord::pixel, filter::linear, address::clamp_to_edge);
+    constant Geometry &geometry = look.geometry;
+    const float2 output_half = output_size(look) / 2;
+    const float2 source_half = float2(geometry.source_width, geometry.source_height) / 2;
+    const float half_diagonal = length(output_half);
+    const float scale = length(source_half) * geometry.crop / half_diagonal;
+    const float k1 = geometry.distortion_k1 / (half_diagonal * half_diagonal);
+    const float3 channel_scale = 1 + geometry.chromatic_aberration * float3(1, 0, -1);
+    const uint samples = geometry.supersample;
+    float3 sum = 0;
+    for (uint sample = 0; sample < samples * samples; sample++) {
+        const float2 inside = (float2(sample % samples, sample / samples) + 0.5) / samples;
+        const float2 offset = float2(position) + inside - output_half;
+        const float2 lens = offset * (1 + k1 * dot(offset, offset)) * scale;
+        for (uint channel = 0; channel < 3; channel++) {
+            sum[channel] += source.sample(bilinear, source_half + lens * channel_scale[channel])[channel];
+        }
+    }
+    target.write(float4(sum / (samples * samples), 1), position);
+}
+
+/// One direction of a Gaussian blur, clamped at the edges.
+kernel void blur(
+    texture2d<float, access::read> source [[texture(0)]],
+    texture2d<float, access::write> target [[texture(1)]],
+    constant float &sigma [[buffer(0)]],
+    constant int2 &direction [[buffer(1)]],
+    uint2 position [[thread_position_in_grid]]
+) {
+    const int2 last = int2(source.get_width(), source.get_height()) - 1;
+    const int radius = min(32, int(ceil(3 * sigma)));
+    float4 sum = 0;
+    float weights = 0;
+    for (int tap = -radius; tap <= radius; tap++) {
+        const float weight = exp(-float(tap * tap) / (2 * sigma * sigma));
+        const int2 from = clamp(int2(position) + direction * tap, int2(0), last);
+        sum += source.read(uint2(from)) * weight;
+        weights += weight;
+    }
+    target.write(sum / weights, position);
+}
+
+/// Fades from the sharper picture in the centre to the softer one in the corners.
+kernel void fade_to_corners(
+    texture2d<float, access::read> sharp [[texture(0)]],
+    texture2d<float, access::read> soft [[texture(1)]],
+    texture2d<float, access::write> target [[texture(2)]],
+    constant Look &look [[buffer(0)]],
+    uint2 position [[thread_position_in_grid]]
+) {
+    const float weight = radius_squared(look, position);
+    target.write(mix(sharp.read(position), soft.read(position), weight), position);
+}
+
+/// How far a column overexposes the sensor, on average over its height.
+kernel void measure_excess(
+    texture2d<float, access::read> light [[texture(0)]],
+    device float *excess [[buffer(1)]],
+    constant Look &look [[buffer(0)]],
+    uint column [[thread_position_in_grid]]
+) {
+    float sum = 0;
+    for (uint line = 0; line < look.geometry.output_height; line++) {
+        sum += max(light.read(uint2(column, line)).g * look.gain - 1, 0.0);
+    }
+    excess[column] = sum / look.geometry.output_height;
+}
+
+/// One bloom texel: the light above the threshold in a block of pixels.
+kernel void gather_bloom(
+    texture2d<float, access::read> light [[texture(0)]],
+    texture2d<float, access::write> bloom [[texture(1)]],
+    constant Look &look [[buffer(0)]],
+    uint2 position [[thread_position_in_grid]]
+) {
+    const uint2 begin = position * bloom_scale;
+    const uint2 end = min(
+        begin + bloom_scale,
+        uint2(look.geometry.output_width, look.geometry.output_height)
+    );
+    float3 sum = 0;
+    for (uint y = begin.y; y < end.y; y++) {
+        for (uint x = begin.x; x < end.x; x++) {
+            const float3 clipped = min(light.read(uint2(x, y)).rgb * look.gain, 1);
+            sum += max(clipped - look.bloom_threshold, 0);
+        }
+    }
+    const uint2 size = end - begin;
+    bloom.write(float4(sum / (size.x * size.y), 1), position);
+}
+
+static float3 hue_row(constant Look &look, uint index) { return vector(look.hue_map[index]); }
+
+static float wrap_hue(float hue) {
+    if (hue < 0) return hue + 6;
+    return hue >= 6 ? hue - 6 : hue;
+}
+
+static float3 adjust_hue(constant Look &look, float3 rgb) {
+    const float highest = max3(rgb.r, rgb.g, rgb.b);
+    const float chroma = highest - min3(rgb.r, rgb.g, rgb.b);
+    if (chroma <= 0) return rgb;
+    float hue = 4 + (rgb.r - rgb.g) / chroma;
+    if (highest == rgb.g) hue = 2 + (rgb.b - rgb.r) / chroma;
+    if (highest == rgb.r) hue = (rgb.g - rgb.b) / chroma;
+    if (hue < 0) hue += 6;
+    const uint sector = min(uint(hue), 5u);
+    const float3 row = mix(hue_row(look, sector), hue_row(look, (sector + 1) % 6), hue - sector);
+    hue = wrap_hue(hue + row[0] / 60);
+    const float saturation_in = chroma / highest;
+    const float saturation = min(saturation_in * row[1], 1.0);
+    const float value = highest * (1 + (row[2] - 1) * saturation_in);
+    float3 out;
+    for (uint channel = 0; channel < 3; channel++) {
+        const float k = wrap_hue(hue + 5 - 2 * channel);
+        out[channel] = value * (1 - saturation * saturate(min(k, 4 - k)));
+    }
+    return out;
+}
+
+static float3 tone(constant Look &look, float3 light) {
+    const float clip = look.tone_black_clip;
+    const float3 x = saturate((light - clip) / (1 - clip));
+    float3 v = select(1.055 * pow(x, 1 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+    v += look.tone_contrast * v * (1 - v) * (2 * v - 1);
+    v += look.tone_mid * v * (1 - v);
+    return look.tone_black_lift + (1 - look.tone_black_lift) * v;
+}
+
+/// Exposure, lens light, white balance, colour and tone. Writes luma and the two colour
+/// differences.
+kernel void develop(
+    texture2d<float, access::read> light [[texture(0)]],
+    texture2d<float, access::sample> bloom [[texture(1)]],
+    texture2d<float, access::write> target [[texture(2)]],
+    constant Look &look [[buffer(0)]],
+    device const float *excess [[buffer(1)]],
+    uint2 position [[thread_position_in_grid]]
+) {
+    constexpr sampler bilinear(coord::pixel, filter::linear, address::clamp_to_edge);
+    const float2 bloom_position = (float2(position) + 0.5) / bloom_scale;
+    const float r2 = radius_squared(look, position);
+    float3 rgb = light.read(position).rgb * look.gain + vector(look.flare_add);
+    rgb += look.bloom_strength * bloom.sample(bilinear, bloom_position).rgb;
+    rgb *= 1 - vector(look.vignette_r2) * r2 - vector(look.vignette_r4) * r2 * r2;
+    rgb += vector(look.smear) * excess[position.x];
+    rgb = saturate(rgb * vector(look.white_balance));
+    rgb = adjust_hue(look, rgb);
+    const float luminance = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    rgb = tone(look, saturate(mix(float3(luminance), rgb, look.saturation)));
+    target.write(float4(
+        dot(rgb, float3(0.299, 0.587, 0.114)),
+        dot(rgb, float3(-0.168736, -0.331264, 0.5)),
+        dot(rgb, float3(0.5, -0.418688, -0.081312)),
+        1
+    ), position);
+}
+
+/// Averages the luma of the neighbours that are close to the pixel's own, and takes the colour
+/// differences from a blurred picture.
+kernel void reduce_noise(
+    texture2d<float, access::read> picture [[texture(0)]],
+    texture2d<float, access::read> soft [[texture(1)]],
+    texture2d<float, access::write> target [[texture(2)]],
+    constant Look &look [[buffer(0)]],
+    uint2 position [[thread_position_in_grid]]
+) {
+    const int2 last = int2(picture.get_width(), picture.get_height()) - 1;
+    const float centre = picture.read(position).r;
+    float sum = 0;
+    float count = 0;
+    for (int y = -2; y <= 2; y++) {
+        for (int x = -2; x <= 2; x++) {
+            const int2 from = clamp(int2(position) + int2(x, y), int2(0), last);
+            const float value = picture.read(uint2(from)).r;
+            if (abs(value - centre) <= look.nr_luma_threshold) {
+                sum += value;
+                count += 1;
+            }
+        }
+    }
+    target.write(float4(sum / count, soft.read(position).gb, 1), position);
+}
+
+static uint mix32(uint value) {
+    value ^= value >> 16;
+    value *= 0x7feb352d;
+    value ^= value >> 15;
+    value *= 0x846ca68b;
+    return value ^ value >> 16;
+}
+
+static float normal(uint seed, uint2 cell, uint channel) {
+    const uint column = mix32(mix32(seed + 0x9e3779b9) ^ (cell.x * 0x85ebca6b));
+    const uint hash = mix32(mix32(column ^ (cell.y * 0xc2b2ae35)) ^ (channel * 0x27d4eb2f));
+    const uint4 bytes = (uint4(hash) >> uint4(0, 8, 16, 24)) & 0xff;
+    return (float(bytes.x + bytes.y + bytes.z + bytes.w + 2) / 256 - 2) * sqrt(3.0);
+}
+
+/// Noise that is smooth inside its cells, with the same strength everywhere.
+static float cell_noise(uint seed, float cell_px, uint2 position, uint channel) {
+    const float2 at = (float2(position) + 0.5) / cell_px + 0.5;
+    const uint2 cell = uint2(at);
+    const float2 t = fract(at);
+    const float left = mix(normal(seed, cell, channel), normal(seed, cell + uint2(0, 1), channel), t.y);
+    const float right = mix(
+        normal(seed, cell + uint2(1, 0), channel),
+        normal(seed, cell + uint2(1, 1), channel),
+        t.y
+    );
+    const float2 variance = t * t + (1 - t) * (1 - t);
+    return mix(left, right, t.x) / sqrt(variance.x * variance.y);
+}
+
+/// Sharpening and grain, and back to RGB.
+kernel void finish(
+    texture2d<float, access::read> picture [[texture(0)]],
+    texture2d<float, access::read> soft [[texture(1)]],
+    texture2d<float, access::write> target [[texture(2)]],
+    constant Look &look [[buffer(0)]],
+    uint2 position [[thread_position_in_grid]]
+) {
+    float3 ycc = picture.read(position).rgb;
+    ycc.x += look.sharpen_amount * (ycc.x - soft.read(position).r);
+    const float luma = saturate(ycc.x);
+    const float strength = min(0.6 + 2.2 * luma, 1.0) * (1 - 0.65 * smoothstep(0.3, 0.9, luma));
+    ycc.x += look.noise_luma * strength * cell_noise(look.seed, look.noise_luma_cell_px, position, 0);
+    ycc.y += look.noise_chroma * strength
+        * cell_noise(look.seed + 1, look.noise_chroma_cell_px, position, 0);
+    ycc.z += look.noise_chroma * strength
+        * cell_noise(look.seed + 1, look.noise_chroma_cell_px, position, 1);
+    const float3 rgb = float3(
+        ycc.x + 1.402 * ycc.z,
+        ycc.x - 0.344136 * ycc.y - 0.714136 * ycc.z,
+        ycc.x + 1.772 * ycc.y
+    );
+    target.write(float4(saturate(rgb), 1), position);
+}

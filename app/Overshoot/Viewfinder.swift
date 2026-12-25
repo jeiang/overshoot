@@ -63,18 +63,14 @@ struct Viewfinder: View {
                 message(text)
                 SettingsButton()
             }
-        case (_, .starting) where model.previewImage == nil:
+        case (_, .starting) where !model.hasLivePicture:
             ProgressView().tint(Theme.orange)
         case (_, .starting), (_, .live):
-            if let image = model.previewImage {
-                let turned = previewRotation != .zero
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .interpolation(.low)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: turned ? size.height : size.width, height: turned ? size.width : size.height)
-                    .rotationEffect(previewRotation)
-            }
+            let turned = previewRotation != .zero
+            LivePictureView(layer: model.capture.livePicture.layer)
+                .frame(width: turned ? size.height : size.width, height: turned ? size.width : size.height)
+                .rotationEffect(previewRotation)
+                .accessibilityHidden(true)
         }
     }
 

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Metal
 import OvershootCore
 import UniformTypeIdentifiers
 import os
@@ -13,9 +14,12 @@ enum CaptureDump {
     static let isEnabled = ProcessInfo.processInfo.arguments.contains("-dumpcapture")
     private static let lastPreview = OSAllocatedUnfairLock<CGImage?>(initialState: nil)
 
-    static func record(preview: CGImage) {
-        guard isEnabled else { return }
-        lastPreview.withLock { $0 = preview }
+    static func record(preview: MTLTexture) {
+        guard let context = RGBAImage.context(nil, width: preview.width, height: preview.height), let data = context.data else { return }
+        let region = MTLRegionMake2D(0, 0, preview.width, preview.height)
+        preview.getBytes(data, bytesPerRow: context.bytesPerRow, from: region, mipmapLevel: 0)
+        let image = context.makeImage()
+        lastPreview.withLock { $0 = image }
     }
 
     private static var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }

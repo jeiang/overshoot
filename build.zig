@@ -28,11 +28,38 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = core })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cli_module })).step);
 
+    add_compare_step(b, target);
     const xcframework_step = add_xcframework_step(b);
     const auth = provisioning_auth(b);
     const xcodegen_step = add_app_steps(b, xcframework_step, auth);
     add_testflight_step(b, xcodegen_step, auth);
     add_lint_step(b);
+}
+
+/// Renders frames with the core and with the app's viewfinder shader and compares them.
+fn add_compare_step(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const core = b.addLibrary(.{
+        .name = "overshoot_core",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = target,
+            .optimize = .safe,
+            .link_libc = true,
+        }),
+    });
+    const compile = b.addSystemCommand(&.{ "xcrun", "swiftc", "-O", "-I" });
+    compile.addDirectoryArg2(b.path("include"), .{});
+    compile.addFileArg2(b.path("tools/compare/main.swift"), .{});
+    compile.addFileArg2(b.path("app/Overshoot/ViewfinderRenderer.swift"), .{});
+    compile.addArtifactArg2(core, .{});
+    compile.addArg("-o");
+    const compare = compile.addOutputFileArg2("compare", .{});
+    const run = std.Build.Step.Run.create(b, "compare viewfinders");
+    run.addFileArg2(compare, .{});
+    run.addFileArg2(b.path("app/Overshoot/Viewfinder.msl"), .{});
+    run.has_side_effects = true;
+    b.step("compare", "Hold the GPU viewfinder to the CPU's pictures").dependOn(&run.step);
 }
 
 fn ios_library(b: *std.Build, abi: ?std.Target.Abi) *std.Build.Step.Compile {

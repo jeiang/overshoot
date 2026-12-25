@@ -5,6 +5,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const profiles = @import("profiles.zig");
 const exposure = @import("exposure.zig");
+const look_module = @import("look.zig");
+const Look = look_module.Look;
+const Size = look_module.Size;
 const pipeline_module = @import("pipeline.zig");
 const workers_module = @import("workers.zig");
 const Pipeline = pipeline_module.Pipeline;
@@ -53,9 +56,13 @@ const SourceBgra8C = extern struct {
     row_bytes: u32,
 };
 
-const ResultC = extern struct {
+const ExposureC = extern struct {
     exposure_time_s: f32,
     flash_needed: u32,
+};
+
+const ResultC = extern struct {
+    exposure: ExposureC,
     output_width: u32,
     output_height: u32,
     output_rgba: [*]u8,
@@ -166,16 +173,52 @@ fn frame_from(frame: *const FrameC) pipeline_module.Frame {
     };
 }
 
+fn exposure_to(virtual: *const exposure.Virtual) ExposureC {
+    assert(virtual.exposure_time_s > 0);
+    assert(!virtual.flash_needed or !virtual.flash_fired);
+    return .{
+        .exposure_time_s = virtual.exposure_time_s,
+        .flash_needed = @intFromBool(virtual.flash_needed),
+    };
+}
+
 fn result_to(result: *const pipeline_module.Result, out: *ResultC) void {
     assert(result.output_rgba.len > 0);
     assert(result.output_width > 0);
     out.* = .{
-        .exposure_time_s = result.virtual.exposure_time_s,
-        .flash_needed = @intFromBool(result.virtual.flash_needed),
+        .exposure = exposure_to(&result.virtual),
         .output_width = result.output_width,
         .output_height = result.output_height,
         .output_rgba = result.output_rgba.ptr,
     };
+}
+
+fn source_from(source: *const SourceBgra8C) pipeline_module.SourceBgra8 {
+    assert(source.width > 0 and source.width <= preview_dimension_max);
+    assert(source.height > 0 and source.height <= preview_dimension_max);
+    return .{
+        .pixels = source.pixels,
+        .width = source.width,
+        .height = source.height,
+        .row_bytes = source.row_bytes,
+    };
+}
+
+/// Meters a frame and returns the look that the GPU viewfinder renders in a box of this size.
+export fn overshoot_preview_look(
+    source: ?*const SourceBgra8C,
+    frame: ?*const FrameC,
+    width_max: u32,
+    height_max: u32,
+    look: ?*Look,
+) ExposureC {
+    assert(width_max > 0 and width_max <= preview_dimension_max);
+    assert(height_max > 0 and height_max <= preview_dimension_max);
+    const valid_frame = frame_from(frame.?);
+    const box: Size = .{ .width = width_max, .height = height_max };
+    const resolved = pipeline_module.preview_look(source_from(source.?), &valid_frame, box);
+    look.?.* = resolved.look;
+    return exposure_to(&resolved.virtual);
 }
 
 export fn overshoot_preview_process(
@@ -184,14 +227,8 @@ export fn overshoot_preview_process(
     frame: ?*const FrameC,
     result: ?*ResultC,
 ) void {
-    const s = source.?;
     const valid_frame = frame_from(frame.?);
-    const processed = pipeline.?.process_preview(.{
-        .pixels = s.pixels,
-        .width = s.width,
-        .height = s.height,
-        .row_bytes = s.row_bytes,
-    }, &valid_frame);
+    const processed = pipeline.?.process_preview(source_from(source.?), &valid_frame);
     result_to(&processed, result.?);
 }
 

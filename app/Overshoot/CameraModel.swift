@@ -85,10 +85,13 @@ final class CameraModel {
         }
     }
     var session: SessionState = .starting
-    private(set) var shot: ShotState?
+    private(set) var shot: ShotState? {
+        didSet { capture.update(covered: shot != nil) }
+    }
     /// Grows with every saved photo; what shows the album or the free space refreshes on it.
     private(set) var photosSaved = 0
-    var previewImage: CGImage?
+    /// False until the camera's first frame is on screen.
+    var hasLivePicture = false
     /// The zoom bar lights up while zooming and dims 1.5 s later.
     private(set) var zoomBarLit = false
     /// The newest photo in the Overshoot album, shown on the gallery key.

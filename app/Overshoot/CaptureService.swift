@@ -4,7 +4,7 @@ import OvershootCore
 import UIKit
 import os
 
-/// Owns the capture session, runs the live preview through the core pipeline, and takes photos.
+/// Owns the capture session, draws the live picture, and takes photos.
 /// Session state belongs to `sessionQueue`; what other queues share is behind locks.
 final class CaptureService: NSObject, @unchecked Sendable {
     weak var model: CameraModel?
@@ -15,13 +15,16 @@ final class CaptureService: NSObject, @unchecked Sendable {
     private let photoOutput = AVCapturePhotoOutput()
     private var device: AVCaptureDevice?
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
-    private let preview = PreviewPipeline()
+    private let previewQueue = DispatchQueue(label: "co.aidanpinard.overshoot.preview")
+    let livePicture = LivePicture()
     private let settingsLock = OSAllocatedUnfairLock(initialState: CaptureSettings())
-    private let pausedLock = OSAllocatedUnfairLock(initialState: false)
+    /// Whether a photo covers the live picture, which then only meters.
+    private let coveredLock = OSAllocatedUnfairLock(initialState: false)
     private var configured = false
     /// Whether the viewfinder is on screen.
     private var wanted = false
     private var frameCounter: UInt32 = 0
+    private var hasDrawn = false
     /// The emulated camera's auto-flash decision for the latest preview frame. Auto flash follows
     /// it instead of the iPhone's own decision, which rarely fires in rooms a compact would light.
     private let flashNeeded = OSAllocatedUnfairLock(initialState: false)
@@ -42,9 +45,8 @@ final class CaptureService: NSObject, @unchecked Sendable {
 
     private var settings: CaptureSettings { settingsLock.withLock { $0 } }
 
-    private var paused: Bool {
-        get { pausedLock.withLock { $0 } }
-        set { pausedLock.withLock { $0 = newValue } }
+    func update(covered: Bool) {
+        coveredLock.withLock { $0 = covered }
     }
 
     func start() {
@@ -105,6 +107,8 @@ final class CaptureService: NSObject, @unchecked Sendable {
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else { return false }
         session.beginConfiguration()
         session.sessionPreset = .photo
+        // The passes read sRGB; with a photo output the session would pick Display P3.
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
         guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else {
             session.commitConfiguration()
             publish(.unavailable("Cannot open the camera"))
@@ -116,7 +120,7 @@ final class CaptureService: NSObject, @unchecked Sendable {
         // deliversPreviewSizedOutputBuffers throws unless automatic sizing is off first.
         videoOutput.automaticallyConfiguresOutputBufferDimensions = false
         videoOutput.deliversPreviewSizedOutputBuffers = true
-        videoOutput.setSampleBufferDelegate(self, queue: preview.queue)
+        videoOutput.setSampleBufferDelegate(self, queue: previewQueue)
         guard session.canAddOutput(videoOutput), session.canAddOutput(photoOutput) else {
             session.commitConfiguration()
             publish(.unavailable("Cannot configure the camera"))
@@ -196,7 +200,6 @@ final class CaptureService: NSObject, @unchecked Sendable {
                 end(backgroundTime)
                 return
             }
-            paused = true
             let settings = self.settings
             let photoSettings = makePhotoSettings()
             let flash: AVCaptureDevice.FlashMode = switch settings.flash {
@@ -227,34 +230,42 @@ final class CaptureService: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Shows the result and lets the live picture run again.
     private func finish(_ result: ShotState) {
-        paused = false
         DispatchQueue.main.async { [weak self] in self?.model?.finish(result) }
     }
 }
 
 extension CaptureService: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard !paused, let device, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        // The core asserts matching aspect ratios; skip frames that are not 3:4 portrait.
-        let aspect = Double(width) / Double(height) / (Double(PreviewPipeline.width) / Double(PreviewPipeline.height))
-        guard abs(aspect - 1) < 0.009 else { return }
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
-        let settings = self.settings
+        guard let device, let frame = CMSampleBufferGetImageBuffer(sampleBuffer),
+              let (look, exposure) = look(for: frame, from: device)
+        else { return }
+        flashNeeded.withLock { $0 = exposure.flash_needed != 0 }
+        guard !coveredLock.withLock({ $0 }) else { return }
+        livePicture.draw(frame, look: look)
+        if !hasDrawn {
+            hasDrawn = true
+            DispatchQueue.main.async { [weak self] in self?.model?.hasLivePicture = true }
+        }
+    }
+
+    /// Meters the frame. Nil for a frame that is not portrait, as before the rotation applies.
+    private func look(for frame: CVPixelBuffer, from device: AVCaptureDevice) -> (overshoot_look, overshoot_exposure)? {
+        let width = CVPixelBufferGetWidth(frame)
+        let height = CVPixelBufferGetHeight(frame)
+        guard width < height else { return nil }
+        CVPixelBufferLockBaseAddress(frame, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(frame) else { return nil }
         var source = overshoot_source_bgra8(
             pixels: base.assumingMemoryBound(to: UInt8.self),
             width: UInt32(width),
             height: UInt32(height),
-            row_bytes: UInt32(CVPixelBufferGetBytesPerRow(pixelBuffer))
+            row_bytes: UInt32(CVPixelBufferGetBytesPerRow(frame))
         )
         frameCounter &+= 1
-        var frame = overshoot_frame(
-            settings: settings,
+        var settings = overshoot_frame(
+            settings: self.settings,
             exposureTime: Float(device.exposureDuration.seconds),
             iso: device.iso,
             aperture: device.lensAperture,
@@ -263,11 +274,9 @@ extension CaptureService: AVCaptureVideoDataOutputSampleBufferDelegate {
             temperature: temperature(device),
             seed: frameCounter
         )
-        let result = preview.process(&source, &frame)
-        flashNeeded.withLock { $0 = result.flash_needed != 0 }
-        guard let image = RGBAImage.make(result.output_rgba, width: Int(result.output_width), height: Int(result.output_height)) else { return }
-        CaptureDump.record(preview: image)
-        DispatchQueue.main.async { [weak self] in self?.model?.previewImage = image }
+        var look = overshoot_look()
+        let exposure = overshoot_preview_look(&source, &settings, LivePicture.widthMax, LivePicture.heightMax, &look)
+        return (look, exposure)
     }
 
     /// The scene's white-balance temperature, or 0 when the gains are outside the range that
@@ -351,13 +360,6 @@ final class BackgroundTime {
 }
 
 enum RGBAImage {
-    /// Copies RGBA8 pixels into a new `CGImage`.
-    static func make(_ pixels: UnsafePointer<UInt8>, width: Int, height: Int) -> CGImage? {
-        guard let context = context(nil, width: width, height: height), let data = context.data else { return nil }
-        data.copyMemory(from: pixels, byteCount: width * height * 4)
-        return context.makeImage()
-    }
-
     /// Draws into `pixels`, or into its own memory without them.
     static func context(_ pixels: UnsafeMutablePointer<UInt8>?, width: Int, height: Int) -> CGContext? {
         CGContext(
