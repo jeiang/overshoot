@@ -109,6 +109,10 @@ pub const Metered = struct {
 /// Charge leaking down the columns takes the colour that manuals describe: purplish red.
 const smear_tint = [3]f32{ 1, 0.35, 0.7 };
 
+/// The viewfinder and movies start from the iPhone's finished pictures, which have more colour than
+/// the light that photos start from. Measured on RAW files of six iPhones, which hold both.
+const finished_colour: f32 = 0.85;
+
 /// The size of the colour noise blotches that every measured camera has.
 const noise_chroma_cell_px: f32 = 4;
 
@@ -235,7 +239,7 @@ pub fn resolve(
         .smear = scale3(smear_tint, smear),
         .white_balance = white_balance,
         .hue_map = profile.hue_map,
-        .saturation = profile.saturation,
+        .saturation = profile.saturation * if (options.photo) 1 else finished_colour,
         .tone_black_clip = profile.tone_black_clip,
         .tone_contrast = profile.tone_contrast,
         .tone_mid = profile.tone_mid,
