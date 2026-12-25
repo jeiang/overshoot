@@ -80,7 +80,7 @@ final class ViewfinderRenderer {
             run(.fadeToCorners, [light, a, b], full)
             swap(&light, &b)
         }
-        run(.measureExcess, [light], MTLSize(width: pictures.width, height: 1, depth: 1))
+        run(.measureExcess, [light], MTLSize(width: max(pictures.width, pictures.height), height: 1, depth: 1))
         run(.gatherBloom, [light, pictures.small[0]], small)
         blur(pictures.small[0], pictures.small[1], pictures.small[2], look.bloom_sigma_px / 8)
         run(.develop, [light, pictures.small[2], a], full)
@@ -107,7 +107,7 @@ final class ViewfinderRenderer {
         // The core's bloom planes are eight times smaller.
         let small = textures(3, width: (width + 7) / 8, height: (height + 7) / 8)
         guard full.count == 4, small.count == 3,
-              let excess = device.makeBuffer(length: width * MemoryLayout<Float>.size, options: .storageModePrivate)
+              let excess = device.makeBuffer(length: max(width, height) * MemoryLayout<Float>.size, options: .storageModePrivate)
         else { return nil }
         pictures = Pictures(width: width, height: height, full: full, small: small, excess: excess)
         return pictures

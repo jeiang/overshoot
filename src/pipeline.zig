@@ -123,8 +123,11 @@ pub const Pipeline = struct {
         const bloom = try gpa.alloc(f32, bloom_plane_count * bloom_capacity);
         errdefer gpa.free(bloom);
         // Photos have no smear.
-        const excess_width = if (options.kind == .preview) options.output_width_max else 0;
-        const column_excess = try gpa.alloc(f32, band_count * excess_width);
+        const column_count_max = if (options.kind == .preview)
+            @max(options.output_width_max, options.output_height_max)
+        else
+            0;
+        const column_excess = try gpa.alloc(f32, band_count * column_count_max);
         errdefer gpa.free(column_excess);
         pipeline.* = .{
             .gpa = gpa,
@@ -830,7 +833,8 @@ fn blur_plane(
 
 // Smear and bloom.
 
-/// How far each column overexposes the sensor, on average over its height.
+/// How far each column of the sensor is overexposed on average. The columns run along the picture's
+/// short side, whichever way the camera is held.
 const ExcessPass = struct {
     green: []const f32,
     width: u32,
@@ -841,11 +845,13 @@ const ExcessPass = struct {
     fn run(pass: *const ExcessPass, rows: Rows, band_index: u32) void {
         assert(band_index < band_count);
         assert(rows.end <= pass.height);
-        const excess = pass.column_excess[band_index * pass.width ..][0..pass.width];
+        const turned = pass.height > pass.width;
+        const column_count = @max(pass.width, pass.height);
+        const excess = pass.column_excess[band_index * column_count ..][0..column_count];
         @memset(excess, 0);
         for (rows.begin..rows.end) |y| {
-            for (excess, pass.green[y * pass.width ..][0..pass.width]) |*sum, g| {
-                sum.* += @max(g * pass.gain - 1, 0);
+            for (pass.green[y * pass.width ..][0..pass.width], 0..) |g, x| {
+                excess[if (turned) y else x] += @max(g * pass.gain - 1, 0);
             }
         }
     }
@@ -854,7 +860,8 @@ const ExcessPass = struct {
 fn run_excess(pipeline: *Pipeline, look: *const Look, green: []const f32) []const f32 {
     const width = look.geometry.output_width;
     const height = look.geometry.output_height;
-    assert(pipeline.column_excess.len >= band_count * width);
+    const column_count = @max(width, height);
+    assert(pipeline.column_excess.len >= band_count * column_count);
     const pass: ExcessPass = .{
         .green = green,
         .width = width,
@@ -863,12 +870,13 @@ fn run_excess(pipeline: *Pipeline, look: *const Look, green: []const f32) []cons
         .column_excess = pipeline.column_excess,
     };
     run_stage(pipeline, &pass);
-    const excess = pipeline.column_excess[0..width];
+    const excess = pipeline.column_excess[0..column_count];
     for (1..band_count) |band| {
-        for (excess, pipeline.column_excess[band * width ..][0..width]) |*sum, e| sum.* += e;
+        const more = pipeline.column_excess[band * column_count ..][0..column_count];
+        for (excess, more) |*sum, e| sum.* += e;
     }
-    const h: f32 = @floatFromInt(height);
-    for (excess) |*sum| sum.* /= h;
+    const length: f32 = @floatFromInt(@min(width, height));
+    for (excess) |*sum| sum.* /= length;
     return excess;
 }
 
@@ -982,7 +990,10 @@ const MegaPass = struct {
         const dy = @as(f32, @floatFromInt(y)) + 0.5 - half_h;
         const r2 = (dx * dx + splat(dy * dy)) / splat(half_w * half_w + half_h * half_h);
         const r4 = r2 * r2;
-        const excess = if (mega.column_excess) |columns| load(columns, x) else splat(0);
+        const excess = if (mega.column_excess) |columns|
+            if (mega.height > mega.width) splat(columns[y]) else load(columns, x)
+        else
+            splat(0);
         var out: [3]V = undefined;
         for (&out, 0..) |*channel, c| {
             const row = mega.source[c][@as(usize, y) * mega.width ..][0..mega.width];

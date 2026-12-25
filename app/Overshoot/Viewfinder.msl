@@ -123,18 +123,22 @@ kernel void fade_to_corners(
     target.write(mix(sharp.read(position), soft.read(position), weight), position);
 }
 
-/// How far a column overexposes the sensor, on average over its height.
+/// How far a column of the sensor is overexposed on average. The columns run along the picture's short
+/// side, whichever way the camera is held.
 kernel void measure_excess(
     texture2d<float, access::read> light [[texture(0)]],
     device float *excess [[buffer(1)]],
     constant Look &look [[buffer(0)]],
     uint column [[thread_position_in_grid]]
 ) {
+    const bool turned = look.geometry.output_height > look.geometry.output_width;
+    const uint length = min(look.geometry.output_width, look.geometry.output_height);
     float sum = 0;
-    for (uint line = 0; line < look.geometry.output_height; line++) {
-        sum += max(light.read(uint2(column, line)).g * look.gain - 1, 0.0);
+    for (uint line = 0; line < length; line++) {
+        const uint2 position = turned ? uint2(line, column) : uint2(column, line);
+        sum += max(light.read(position).g * look.gain - 1, 0.0);
     }
-    excess[column] = sum / look.geometry.output_height;
+    excess[column] = sum / length;
 }
 
 /// One bloom texel: the light above the threshold in a block of pixels.
@@ -214,7 +218,8 @@ kernel void develop(
     float3 rgb = light.read(position).rgb * look.gain + vector(look.flare_add);
     rgb += look.bloom_strength * bloom.sample(bilinear, bloom_position).rgb;
     rgb *= 1 - vector(look.vignette_r2) * r2 - vector(look.vignette_r4) * r2 * r2;
-    rgb += vector(look.smear) * excess[position.x];
+    const bool turned = look.geometry.output_height > look.geometry.output_width;
+    rgb += vector(look.smear) * excess[turned ? position.y : position.x];
     rgb = saturate(rgb * vector(look.white_balance));
     rgb = adjust_hue(look, rgb);
     const float luminance = dot(rgb, float3(0.2126, 0.7152, 0.0722));
