@@ -1,10 +1,11 @@
-//! overshoot-cli: renders photos through the core pipeline and measures tone statistics, for
-//! tuning the camera profiles against reference photos.
+//! overshoot-cli: renders photos through the core pipeline and measures tone, colour, noise and
+//! sharpness, for tuning the camera profiles against reference photos.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const overshoot = @import("overshoot");
 const image_io = @import("image_io.zig");
+const measure = @import("measure.zig");
 const profiles = overshoot.profiles;
 const pipeline_module = overshoot.pipeline;
 
@@ -326,10 +327,21 @@ fn stats(gpa: std.mem.Allocator, path: [:0]const u8, writer: *std.Io.Writer) !vo
         histograms.bright_sum[1] / bright,
         histograms.bright_sum[2] / bright,
     });
-    try writer.print(" p0.5 rgb {d:.3} {d:.3} {d:.3}\n", .{
+    try writer.print(" p0.5 rgb {d:.3} {d:.3} {d:.3}", .{
         percentile(&histograms.channel[0], n, 0.005),
         percentile(&histograms.channel[1], n, 0.005),
         percentile(&histograms.channel[2], n, 0.005),
+    });
+    const detail = try measure.detail(gpa, &.{
+        .rgba = pixels,
+        .width = size.width,
+        .height = size.height,
+    });
+    try writer.print(" noise {d:.2} chroma {d:.2} grain {d:.2} edge {d:.2} px\n", .{
+        detail.noise_luma,
+        detail.noise_chroma,
+        detail.grain,
+        detail.edge_px,
     });
 }
 
@@ -378,4 +390,8 @@ test "jpeg: ImageIO decodes what the encoder wrote" {
         }
         try std.testing.expect(difference < 3 * 3 * width * height);
     }
+}
+
+test {
+    _ = measure;
 }
