@@ -98,6 +98,15 @@ pub const Metered = struct {
         return @exp2(stops_low);
     }
 
+    /// How much more light the iPhone caught than its finished picture shows. Its exposure keeps
+    /// that light near one level, but its finish leaves a dim scene dim. Measured on an iPhone 16.
+    pub fn hidden_light(metered: *const Metered) f32 {
+        const caught = 0.125;
+        const ratio = std.math.clamp(caught / metered.mean_at(1), 1, 3);
+        assert(std.math.isFinite(ratio));
+        return ratio;
+    }
+
     fn mean_at(metered: *const Metered, gain: f32) f32 {
         assert(gain > 0);
         var sum: f32 = 0;
@@ -116,8 +125,8 @@ pub const Metered = struct {
 const smear_tint = [3]f32{ 1, 0.35, 0.7 };
 
 /// The viewfinder and movies start from the iPhone's finished pictures, which have more colour than
-/// the light that photos start from. Measured on RAW files of six iPhones, which hold both.
-const finished_colour: f32 = 0.85;
+/// the light that photos start from. Measured against RAW files of seven iPhones.
+const finished_colour: f32 = 0.9;
 
 /// The share of a photo's sharpening that movies get. With each movie's own softness it gives the
 /// detail of real movies from six of the cameras.

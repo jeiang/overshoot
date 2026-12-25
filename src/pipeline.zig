@@ -294,7 +294,9 @@ fn resolve_look(
     );
     const metered = meter(Source, source, &geometry);
     const gain = metered.gain_for(profile.meter_target);
-    const virtual = exposure.program(profile, frame.zoom, &frame.capture, gain);
+    var capture = frame.capture;
+    if (kind != .still) capture.iso /= metered.hidden_light();
+    const virtual = exposure.program(profile, frame.zoom, &capture, gain);
     const look = look_module.resolve(profile, &virtual, &metered, &geometry, &.{
         .zoom = frame.zoom,
         .temperature_k = frame.temperature_k,
