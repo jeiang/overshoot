@@ -260,11 +260,14 @@ final class CaptureService: NSObject, @unchecked Sendable {
         guard let device, (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
         let ranges = device.activeFormat.videoSupportedFrameRateRanges
+        var duration = CMTime.invalid
         if let rate, ranges.contains(where: { $0.minFrameRate <= Double(rate) && Double(rate) <= $0.maxFrameRate }) {
-            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(rate))
-        } else {
-            device.activeVideoMinFrameDuration = .invalid
+            duration = CMTime(value: 1, timescale: CMTimeScale(rate))
         }
+        // In this order the shortest duration never exceeds the longest.
+        device.activeVideoMinFrameDuration = .invalid
+        device.activeVideoMaxFrameDuration = duration
+        device.activeVideoMinFrameDuration = duration
     }
 
     @MainActor func startMovie() {
