@@ -8,14 +8,24 @@ struct Camera: Hashable {
     static let all = (0..<overshoot_camera_count()).map(Camera.init)
 
     var info: overshoot_camera_info { overshoot_camera_info_get(rawValue) }
-    var hasDateStamp: Bool { info.has_date_stamp != 0 }
+    /// The style of the date that the camera can print into its photos.
+    var stamp: DateStamp? {
+        switch info.stamp {
+        case 1: .canon
+        case 2: .nikon
+        default: nil
+        }
+    }
     var hasFlash: Bool { info.has_flash != 0 }
     var zoomRatio: Float { info.zoom_ratio }
     var name: String { String(cString: info.name) }
     var badge: String { String(cString: info.badge) }
     var cliName: String { String(cString: info.cli_name) }
 
-    var next: Camera { Self.all[(Int(rawValue) + 1) % Self.all.count] }
+    /// The menu's sections, each from the oldest camera to the newest.
+    static let sections: [(title: String, cameras: [Camera])] = ["Compact cameras", "Phones", "Large sensors"].enumerated().map { kind, title in
+        (title, all.filter { $0.info.kind == kind }.sorted { $0.info.year < $1.info.year })
+    }
 
     /// The magnification the lens really reaches: most zooms rest only at fixed positions.
     func zoomRatio(at zoom: Float) -> Float { overshoot_camera_zoom_ratio(rawValue, zoom) }

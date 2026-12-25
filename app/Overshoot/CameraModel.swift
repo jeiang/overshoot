@@ -66,12 +66,18 @@ final class CameraModel {
         }
     }
     var flash: FlashMode = .auto { didSet { publishSettings() } }
+    /// Off for a camera without a date stamp.
     var dateStamp: DateStampMode {
-        didSet {
-            Self.defaults.set(dateStamp.rawValue, forKey: "dateStamp")
+        get { dateStamps[camera.info.stamp] ?? .off }
+        set {
+            dateStamps[camera.info.stamp] = newValue
+            Self.defaults.set(newValue.rawValue, forKey: Self.dateStampKeys[camera.info.stamp]!)
             publishSettings()
         }
     }
+    /// The setting for each style of stamp. As on the cameras, Canon's starts on and Nikon's off.
+    private var dateStamps: [UInt32: DateStampMode]
+    private static let dateStampKeys: [UInt32: String] = [1: "dateStamp", 2: "dateStampNikon"]
     var clockOffsetSeconds: Double {
         didSet {
             Self.defaults.set(clockOffsetSeconds, forKey: "clockOffsetSeconds")
@@ -106,9 +112,12 @@ final class CameraModel {
     init() {
         let defaults = Self.defaults
         camera = Camera.all.first { Int($0.rawValue) == defaults.integer(forKey: "camera") } ?? Camera.all[0]
-        dateStamp = DateStampMode(rawValue: defaults.string(forKey: "dateStamp") ?? "") ?? .date
         clockOffsetSeconds = defaults.double(forKey: "clockOffsetSeconds")
         facebookCopy = defaults.bool(forKey: "facebookCopy")
+        dateStamps = [1: .date, 2: .off]
+        for (style, key) in Self.dateStampKeys {
+            if let mode = DateStampMode(rawValue: defaults.string(forKey: key) ?? "") { dateStamps[style] = mode }
+        }
         capture.model = self
         publishSettings()
         DispatchQueue.global(qos: .utility).async { CaptureDump.removeOldDumpsUnlessEnabled() }

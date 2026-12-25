@@ -6,25 +6,24 @@ import UIKit
 struct StatusBar: View {
     @Environment(CameraModel.self) private var model
     let vertical: Bool
+    let openMenu: () -> Void
     @State private var shotsRemaining = 0
 
     var body: some View {
         let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         layout {
-            Button {
-                model.camera = model.camera.next
-            } label: {
+            Button(action: openMenu) {
                 HStack(spacing: 5) {
                     Image(systemName: "camera.fill").foregroundStyle(Theme.orange)
                     Text(model.camera.badge)
                 }
                 .statusKey()
             }
-            .accessibilityLabel("Camera: \(model.camera.name). Tap to switch.")
+            .accessibilityLabel("Camera: \(model.camera.name). Tap to change.")
             Button { model.flash = model.flash.next } label: { FlashIcon(mode: model.camera.hasFlash ? model.flash : .off).statusKey() }
                 .disabled(!model.camera.hasFlash)
                 .accessibilityLabel(model.camera.hasFlash ? "Flash \(model.flash.rawValue)" : "No flash")
-            if model.camera.hasDateStamp, model.dateStamp != .off {
+            if model.dateStamp != .off {
                 Text("DATE")
                     .font(Theme.font(11))
                     .padding(.horizontal, 4)

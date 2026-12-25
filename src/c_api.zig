@@ -28,12 +28,15 @@ const CameraInfo = extern struct {
     name: [*:0]const u8,
     badge: [*:0]const u8,
     cli_name: [*:0]const u8,
+    kind: u32,
+    year: u32,
     native_width: u32,
     native_height: u32,
     zoom_ratio: f32,
     file_megabytes_average: f32,
     has_flash: u32,
-    has_date_stamp: u32,
+    has_movies: u32,
+    stamp: u32,
 };
 
 const FrameC = extern struct {
@@ -95,12 +98,15 @@ export fn overshoot_camera_info_get(camera: u32) CameraInfo {
         .name = profile.name.ptr,
         .badge = profile.badge.ptr,
         .cli_name = profile.cli_name.ptr,
+        .kind = @backingInt(profile.kind),
+        .year = profile.year,
         .native_width = profile.native_width,
         .native_height = profile.native_height,
         .zoom_ratio = profile.lens.zoom_ratio(),
         .file_megabytes_average = profile.file_megabytes_average,
         .has_flash = @intFromBool(profile.flash != null),
-        .has_date_stamp = @intFromBool(profile.has_date_stamp),
+        .has_movies = @intFromBool(profile.has_movies),
+        .stamp = @backingInt(profile.stamp),
     };
 }
 

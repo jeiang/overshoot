@@ -274,7 +274,8 @@ fn resolve_look(
         std.math.clamp(@ceil(spacing - Source.spacing_slack), 1, 4),
     );
     const metered = meter(Source, source, &geometry);
-    const virtual = exposure.program(profile, frame.zoom, &frame.capture, metered.luminance);
+    const gain = metered.gain_for(profile.meter_target);
+    const virtual = exposure.program(profile, frame.zoom, &frame.capture, gain);
     const look = look_module.resolve(profile, &virtual, &metered, &geometry, &.{
         .zoom = frame.zoom,
         .temperature_k = frame.temperature_k,
@@ -655,8 +656,7 @@ fn meter(
     const half_diagonal = look_module.diagonal(size) / 2;
     // The weight is three times higher in the centre than at the edges.
     const falloff = -1 / (2 * 0.3 * 0.3 * half_diagonal * half_diagonal);
-    var luminance: f64 = 0;
-    var weights: f64 = 0;
+    var metered: look_module.Metered = .{};
     var sums: [3]f64 = @splat(0);
     var count: f64 = 0;
     var y: u32 = 0;
@@ -682,18 +682,14 @@ fn meter(
             const dy = centre_y - projection.output_half[1];
             const weight = splat(1) + splat(2) *
                 @exp((dx * dx + splat(dy * dy)) * splat(falloff));
-            // Clipped at white like a sensor's meter: RAW input carries lamps at up to 9x white,
-            // which would otherwise pull the exposure down by several stops.
-            const luma = @min(luminance_of(rgb), splat(1));
-            luminance += @reduce(.Add, luma * weight);
-            weights += @reduce(.Add, @select(f32, inside, weight, splat(0)));
+            const luminances: [lanes]f32 = luminance_of(rgb);
+            const weights: [lanes]f32 = @select(f32, inside, weight, splat(0));
+            for (luminances, weights) |luminance, w| metered.add(luminance, w);
         }
     }
     assert(count > 0);
-    assert(weights > 0);
-    var means: [3]f32 = undefined;
-    for (&means, sums) |*mean, sum| mean.* = @floatCast(sum / count);
-    return .{ .luminance = @floatCast(luminance / weights), .means = means };
+    for (&metered.means, sums) |*mean, sum| mean.* = @floatCast(sum / count);
+    return metered;
 }
 
 fn luminance_of(rgb: [3]V) V {

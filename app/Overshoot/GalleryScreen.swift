@@ -82,7 +82,7 @@ struct GalleryScreen: View {
                     ForEach(assets, id: \.localIdentifier) { asset in
                         Button { viewing = asset.localIdentifier } label: { Thumbnail(asset: asset, side: side) }
                             .buttonStyle(.plain)
-                            .accessibilityLabel(asset.creationDate.map { DateStamp.text(date: $0, includeTime: true) } ?? "Photo")
+                            .accessibilityLabel(asset.creationDate.map { DateStamp.canon.text(date: $0, includeTime: true) } ?? "Photo")
                     }
                 }
             }
@@ -186,7 +186,7 @@ private struct PhotoViewer: View {
 
     private var dateText: String {
         guard let date = asset?.creationDate else { return "" }
-        return DateStamp.text(date: date, includeTime: true)
+        return DateStamp.canon.text(date: date, includeTime: true)
     }
 
     private func loadCameraName() async {

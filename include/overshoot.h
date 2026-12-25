@@ -10,12 +10,17 @@ typedef struct {
     const char *name;
     const char *badge;
     const char *cli_name;
+    /* 0 is a compact, 1 a phone, 2 a camera with a large sensor. */
+    uint32_t kind;
+    uint32_t year;
     uint32_t native_width;
     uint32_t native_height;
     float zoom_ratio;
     float file_megabytes_average;
     uint32_t has_flash;
-    uint32_t has_date_stamp;
+    uint32_t has_movies;
+    /* The date stamp's style: 0 is none, 1 Canon's, 2 Nikon's. */
+    uint32_t stamp;
 } overshoot_camera_info;
 
 typedef struct {

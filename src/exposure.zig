@@ -105,11 +105,12 @@ pub fn program(
     profile: *const Profile,
     zoom: f32,
     capture: *const Capture,
-    mean_luminance: f32,
+    /// Brings the capture to the brightness that the camera's meter aims for.
+    gain_wanted: f32,
 ) Virtual {
-    assert(std.math.isFinite(mean_luminance));
+    assert(std.math.isFinite(gain_wanted));
+    assert(gain_wanted > 0);
     const position = zoom_position(profile, zoom);
-    const gain_wanted = profile.meter_target / @max(mean_luminance, 1e-4);
     var aperture = position.aperture;
     // Without capture metadata only the meter is known: keep a neutral exposure.
     var exposure: Exposure = .{ .iso = profile.exposure_steps[0].iso, .shutter_s = 1.0 / 60.0 };
@@ -242,12 +243,11 @@ test "program: daylight on Canon gives base ISO and the meter gain" {
         .aperture = 1.6,
         .flash_fired = false,
     };
-    const virtual = program(&profiles.canon_a3400, 0, &capture, 0.18);
+    const virtual = program(&profiles.canon_a3400, 0, &capture, 1.2);
     try std.testing.expectEqual(@as(f32, 100), virtual.iso);
     try std.testing.expect(std.mem.findScalar(f32, &shutter_stops_s, virtual.exposure_time_s) !=
         null);
-    const expected_gain = profiles.canon_a3400.meter_target / 0.18;
-    try std.testing.expectApproxEqRel(expected_gain, virtual.gain, 1e-5);
+    try std.testing.expectApproxEqRel(@as(f32, 1.2), virtual.gain, 1e-5);
     try std.testing.expect(!virtual.flash_needed);
 }
 
@@ -277,15 +277,15 @@ test "program: dim scene on Nikon hits the ISO and shutter limits" {
         .aperture = 1.6,
         .flash_fired = false,
     };
-    const virtual = program(&profiles.nikon_l11, 0, &capture, 0.18);
+    const virtual = program(&profiles.nikon_l11, 0, &capture, 1.2);
     try std.testing.expectEqual(@as(f32, 400), virtual.iso);
     try std.testing.expectApproxEqRel(@as(f32, 0.25), virtual.exposure_time_s, 1e-5);
-    try std.testing.expect(virtual.gain < profiles.nikon_l11.meter_target / 0.18);
+    try std.testing.expect(virtual.gain < 1.2);
     try std.testing.expect(virtual.flash_needed);
 }
 
-test "program: flash, invalid metadata and zero luminance" {
-    // Goal: special cases stay defined. Method: flash, missing metadata, and a black frame.
+test "program: flash, invalid metadata and a black frame" {
+    // Goal: special cases stay defined. Method: flash, missing metadata, and a huge gain.
     var capture: Capture = .{
         .metadata_valid = true,
         .exposure_time_s = 1.0 / 30.0,
@@ -293,23 +293,23 @@ test "program: flash, invalid metadata and zero luminance" {
         .aperture = 1.6,
         .flash_fired = true,
     };
-    const flash = program(&profiles.canon_a3400, 0.5, &capture, 0.1);
+    const flash = program(&profiles.canon_a3400, 0.5, &capture, 2);
     const flash_exposure = profiles.canon_a3400.flash.?.exposure;
     try std.testing.expectEqual(flash_exposure.shutter_s, flash.exposure_time_s);
     try std.testing.expect(!flash.flash_needed);
     capture.metadata_valid = false;
-    const invalid = program(&profiles.nikon_l11, 0, &capture, 0.1);
+    const invalid = program(&profiles.nikon_l11, 0, &capture, 2);
     try std.testing.expectApproxEqRel(@as(f32, 1.0 / 60.0), invalid.exposure_time_s, 1e-5);
     try std.testing.expectEqual(@as(f32, 64), invalid.iso);
-    const black = program(&profiles.nikon_l11, 1, &capture, 0);
-    try std.testing.expect(std.math.isFinite(black.gain));
+    const black = program(&profiles.nikon_l11, 1, &capture, 16_000);
+    try std.testing.expectEqual(@as(f32, 16), black.gain);
 }
 
 test "white_balance_gains: tungsten stays warm and unknown is neutral" {
-    // Goal: partial AWB leaves a warm cast. Method: 2850 K and 0 K on Canon.
-    const warm = white_balance_gains(&profiles.canon_a3400, 2850);
+    // Goal: partial AWB leaves a warm cast. Method: 2850 K and 0 K on the Sony.
+    const warm = white_balance_gains(&profiles.sony_w80, 2850);
     try std.testing.expect(warm[0] > 1.05);
     try std.testing.expect(warm[2] < 0.95);
-    const neutral = white_balance_gains(&profiles.canon_a3400, 0);
+    const neutral = white_balance_gains(&profiles.sony_w80, 0);
     try std.testing.expectEqual([3]f32{ 1, 1, 1 }, neutral);
 }

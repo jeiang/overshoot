@@ -63,9 +63,46 @@ comptime {
 
 /// What the meter saw through the lens.
 pub const Metered = struct {
-    /// Centre-weighted and clipped at white.
-    luminance: f32,
-    means: [3]f32,
+    means: [3]f32 = @splat(0),
+    /// Centre-weighted share of the picture at each luminance, in steps of a sixteenth of a stop.
+    weights: [bin_count]f32 = @splat(0),
+
+    const bins_per_stop = 16;
+    const stop_min = -14;
+    const bin_count = 20 * bins_per_stop;
+
+    pub fn add(metered: *Metered, luminance: f32, weight: f32) void {
+        assert(weight >= 0);
+        const stops = @log2(@max(luminance, 1e-6)) - stop_min;
+        const bin = std.math.clamp(stops * bins_per_stop, 0, bin_count - 1);
+        metered.weights[@intFromFloat(bin)] += weight;
+    }
+
+    /// The gain that gives the finished picture, clipped at white, this mean.
+    pub fn gain_for(metered: *const Metered, target: f32) f32 {
+        assert(target > 0);
+        assert(target < 1);
+        var stops_low: f32 = -6;
+        var stops_high: f32 = 14;
+        for (0..16) |_| {
+            const stops = (stops_low + stops_high) / 2;
+            if (metered.mean_at(@exp2(stops)) < target) stops_low = stops else stops_high = stops;
+        }
+        return @exp2(stops_low);
+    }
+
+    fn mean_at(metered: *const Metered, gain: f32) f32 {
+        assert(gain > 0);
+        var sum: f32 = 0;
+        var total: f32 = 0;
+        for (metered.weights, 0..) |weight, bin| {
+            const stops = (@as(f32, @floatFromInt(bin)) + 0.5) / bins_per_stop + stop_min;
+            sum += weight * @min(@exp2(stops) * gain, 1);
+            total += weight;
+        }
+        assert(total > 0);
+        return sum / total;
+    }
 };
 
 /// Charge leaking down the columns takes the colour that manuals describe: purplish red.
@@ -98,13 +135,8 @@ pub fn geometry(
     assert(zoom >= 0 and zoom <= 1);
     const position = exposure.zoom_position(profile, zoom);
     // A digital zoom shows the middle of the lens, where its faults are small.
-    const k1 = lerp(profile.distortion_k1_wide, profile.distortion_k1_tele, zoom) /
-        (position.digital * position.digital);
-    const aberration = lerp(
-        profile.chromatic_aberration_wide,
-        profile.chromatic_aberration_tele,
-        zoom,
-    );
+    const k1 = lerp(profile.distortion_k1, zoom) / (position.digital * position.digital);
+    const aberration = lerp(profile.chromatic_aberration, zoom);
     const source_diagonal = diagonal(source);
     const output_diagonal = diagonal(output);
     const focal_length_35mm = position.focal_length_mm * profile.lens.crop_factor;
@@ -161,19 +193,19 @@ pub fn resolve(
     const digital = virtual.digital_zoom;
     const long: f32 = @floatFromInt(@max(shape.output_width, shape.output_height));
     const scale = long / @as(f32, @floatFromInt(profile.native_width));
-    const center = profile.blur_sigma_px_center;
-    const corner = profile.blur_sigma_px_corner;
     const iso_ratio = virtual.iso / 100;
     const flare = profile.flare * virtual.gain;
     const smear: f32 = if (options.smear) profile.smear_strength else 0;
     const luma_noise = noise_at(profile.noise_luma, profile.noise_grain_px * digital * scale);
     const chroma_noise = noise_at(profile.noise_chroma, noise_chroma_cell_px * digital * scale);
-    const r2 = lerp3(profile.vignette_r2_wide, profile.vignette_r2_tele, zoom);
-    const r4 = lerp3(profile.vignette_r4_wide, profile.vignette_r4_tele, zoom);
+    const r2 = lerp3(profile.vignette_r2, zoom);
+    const r4 = lerp3(profile.vignette_r4, zoom);
+    var white_balance = exposure.white_balance_gains(profile, options.temperature_k);
+    for (&white_balance, profile.white_tint) |*gain, tint| gain.* *= tint;
     return .{
         .geometry = shape.*,
-        .blur_sigma_px_center = (center + profile.blur_sigma_px_tele_add * zoom) * digital * scale,
-        .blur_sigma_px_corner_added = @sqrt(corner * corner - center * center) * scale,
+        .blur_sigma_px_center = lerp(profile.blur_sigma_px_center, zoom) * digital * scale,
+        .blur_sigma_px_corner_added = profile.blur_sigma_px_corner * scale,
         .gain = virtual.gain,
         .flare_add = scale3(metered.means, flare),
         .bloom_threshold = profile.bloom_threshold,
@@ -182,16 +214,16 @@ pub fn resolve(
         .vignette_r2 = scale3(r2, 1 / (digital * digital)),
         .vignette_r4 = scale3(r4, 1 / (digital * digital * digital * digital)),
         .smear = scale3(smear_tint, smear),
-        .white_balance = exposure.white_balance_gains(profile, options.temperature_k),
-        .hue_map = hue_rows(&profile.hue_map),
+        .white_balance = white_balance,
+        .hue_map = profile.hue_map,
         .saturation = profile.saturation,
         .tone_black_clip = profile.tone_black_clip,
         .tone_contrast = profile.tone_contrast,
         .tone_mid = profile.tone_mid,
         .tone_black_lift = profile.tone_black_lift,
         .nr_luma_threshold = profile.nr_luma_threshold * @sqrt(iso_ratio),
-        .nr_chroma_sigma_px = @min(profile.nr_chroma_sigma_px * scale * @sqrt(iso_ratio), 10),
-        .sharpen_amount = profile.sharpen_amount,
+        .nr_chroma_sigma_px = profile.nr_chroma_sigma_px * scale,
+        .sharpen_amount = profile.sharpen_amount * sharpening_left(profile, virtual.iso),
         .sharpen_sigma_px = profile.sharpen_sigma_px * scale,
         .noise_luma = luma_noise.amount * std.math.pow(f32, iso_ratio, profile.noise_iso_exponent),
         .noise_luma_cell_px = luma_noise.cell_px,
@@ -212,25 +244,24 @@ fn noise_at(levels: f32, cell_px: f32) Noise {
     return .{ .amount = levels / 255 * @min(1, cell_px), .cell_px = @max(1, cell_px) };
 }
 
-fn hue_rows(map: *const profiles.HueMap) [6][3]f32 {
-    var rows: [6][3]f32 = undefined;
-    for (&rows, map) |*row, adjust| {
-        assert(adjust.saturation > 0);
-        assert(adjust.value > 0);
-        row.* = .{ adjust.shift_degrees, adjust.saturation, adjust.value };
-    }
-    return rows;
+/// 1 at the camera's lowest ISO, falling with every stop to 0 at `sharpen_iso_max`.
+fn sharpening_left(profile: *const Profile, iso: f32) f32 {
+    const iso_min = profile.exposure_steps[0].iso;
+    assert(iso > 0);
+    assert(profile.sharpen_iso_max > iso_min);
+    const eaten = @log2(iso / iso_min) / @log2(profile.sharpen_iso_max / iso_min);
+    return std.math.clamp(1 - eaten, 0, 1);
 }
 
-fn lerp(from: f32, to: f32, way: f32) f32 {
+fn lerp(ends: [2]f32, way: f32) f32 {
     assert(way >= 0);
     assert(way <= 1);
-    return from + (to - from) * way;
+    return ends[0] + (ends[1] - ends[0]) * way;
 }
 
-fn lerp3(from: [3]f32, to: [3]f32, way: f32) [3]f32 {
+fn lerp3(ends: [2][3]f32, way: f32) [3]f32 {
     var out: [3]f32 = undefined;
-    for (&out, from, to) |*value, a, b| value.* = lerp(a, b, way);
+    for (&out, ends[0], ends[1]) |*value, a, b| value.* = lerp(.{ a, b }, way);
     return out;
 }
 

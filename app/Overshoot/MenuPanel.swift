@@ -45,7 +45,7 @@ struct MenuPanel: View {
                 }
             }
             .padding(6)
-            // A phone in landscape has no room for the title and five cameras.
+            // A phone in landscape has no room for the title.
             if verticalSizeClass != .compact {
                 Text(tab.title)
                     .font(Theme.font(17))
@@ -57,7 +57,10 @@ struct MenuPanel: View {
             Rectangle().fill(.white.opacity(0.15)).frame(height: 1)
             ViewThatFits(in: .vertical) {
                 VStack(spacing: 4) { rows }.padding(6)
-                ScrollView { VStack(spacing: 4) { rows }.padding(6) }
+                ScrollViewReader { reader in
+                    ScrollView { VStack(spacing: 4) { rows }.padding(6) }
+                        .onAppear { reader.scrollTo(model.camera, anchor: .center) }
+                }
             }
             Rectangle().fill(.white.opacity(0.15)).frame(height: 1)
             HStack {
@@ -74,19 +77,29 @@ struct MenuPanel: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.silver.opacity(0.4), lineWidth: 1))
         .onAppear { pickedDate = model.cameraClockDate }
         .onChange(of: model.camera) { _, camera in
-            if !camera.hasDateStamp, tab == .stamp { tab = .camera }
+            if camera.stamp == nil, tab == .stamp { tab = .camera }
         }
     }
 
     private var tabs: [Tab] {
-        model.camera.hasDateStamp ? Tab.allCases : Tab.allCases.filter { $0 != .stamp }
+        model.camera.stamp == nil ? Tab.allCases.filter { $0 != .stamp } : Tab.allCases
     }
 
     @ViewBuilder private var rows: some View {
         switch tab {
         case .camera:
-            ForEach(Camera.all, id: \.self) { camera in
-                row(camera.name, selected: model.camera == camera) { model.camera = camera }
+            ForEach(Camera.sections, id: \.title) { section in
+                Text(section.title)
+                    .font(Theme.font(13))
+                    .foregroundStyle(Theme.silver)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(section.cameras, id: \.self) { camera in
+                    row(camera.name, detail: String(camera.info.year), selected: model.camera == camera) { model.camera = camera }
+                        .id(camera)
+                }
             }
         case .stamp:
             row("Off", selected: model.dateStamp == .off) { model.dateStamp = .off }
@@ -113,11 +126,12 @@ struct MenuPanel: View {
         }
     }
 
-    private func row(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+    private func row(_ title: String, detail: String = "", selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
                 Text(title)
                 Spacer()
+                Text(detail).foregroundStyle(selected ? .black : Theme.silver)
                 if selected { Image(systemName: "checkmark") }
             }
             .padding(.horizontal, 12)

@@ -51,8 +51,8 @@ enum StillRenderer {
         guard let bitmap = RGBAImage.context(result.output_rgba, width: Int(result.output_width), height: Int(result.output_height)) else {
             throw StillError.memory
         }
-        if settings.camera.hasDateStamp, settings.dateStamp != .off {
-            DateStamp.draw(in: bitmap, date: date, includeTime: settings.dateStamp == .dateTime, orientation: orientation)
+        if settings.dateStamp != .off {
+            settings.camera.stamp?.draw(in: bitmap, date: date, includeTime: settings.dateStamp == .dateTime, orientation: orientation)
         }
         guard let display = display(of: bitmap, orientation: orientation) else { throw StillError.memory }
         return Still(pipeline: pipeline, display: display, orientation: orientation, dump: dump)
