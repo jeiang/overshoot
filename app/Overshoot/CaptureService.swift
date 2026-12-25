@@ -165,11 +165,11 @@ final class CaptureService: NSObject, @unchecked Sendable {
         let capped = supported.first { $0.width == 4032 && $0.height == 3024 }
         if let dimensions = capped ?? largest { photoOutput.maxPhotoDimensions = dimensions }
         // Allocates the RAW buffers now instead of at the first photo.
-        let current = AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
-            exposureDuration: AVCaptureDevice.currentExposureDuration,
-            iso: AVCaptureDevice.currentISO
+        let exposure = AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+            exposureDuration: device.activeFormat.minExposureDuration,
+            iso: device.activeFormat.minISO
         )
-        photoOutput.setPreparedPhotoSettingsArray([makePhotoSettings(), makePhotoSettings(exposure: current)]) { _, _ in }
+        photoOutput.setPreparedPhotoSettingsArray([makePhotoSettings(), makePhotoSettings(exposure: exposure)]) { _, _ in }
     }
 
     private func observeSession() {
