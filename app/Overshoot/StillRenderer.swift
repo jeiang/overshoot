@@ -156,7 +156,8 @@ enum StillRenderer {
             flashFired: photo.resolvedSettings.isFlashEnabled,
             focalLength35mm: focal.flatMap { $0 > 0 ? $0 : nil } ?? previewFocalLength35mm,
             temperature: temperature,
-            seed: UInt32(truncatingIfNeeded: Int64(photo.timestamp.value))
+            seed: UInt32(truncatingIfNeeded: Int64(photo.timestamp.value)),
+            movie: false
         )
     }
 

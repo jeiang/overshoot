@@ -222,6 +222,7 @@ fn render(gpa: std.mem.Allocator, io: std.Io, options: *const RenderOptions) !vo
         },
         .focal_length_35mm_capture = options.focal_length_35mm_capture,
         .temperature_k = options.temperature_k,
+        .movie = false,
         .seed = options.seed,
     };
     const result = pipeline.process_still(size.width, size.height, &frame);

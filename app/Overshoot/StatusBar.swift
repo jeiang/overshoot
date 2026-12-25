@@ -20,20 +20,24 @@ struct StatusBar: View {
                 .statusKey()
             }
             .accessibilityLabel("Camera: \(model.camera.name). Tap to change.")
-            Button { model.flash = model.flash.next } label: { FlashIcon(mode: model.camera.hasFlash ? model.flash : .off).statusKey() }
-                .disabled(!model.camera.hasFlash)
-                .accessibilityLabel(model.camera.hasFlash ? "Flash \(model.flash.rawValue)" : "No flash")
-            if model.dateStamp != .off {
-                Text("DATE")
-                    .font(Theme.font(11))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
+            if model.camera.hasMovies {
+                Button { model.takesMovies.toggle() } label: {
+                    Image(systemName: "video.fill")
+                        .foregroundStyle(model.takesMovies ? Theme.orange : Theme.silver)
+                        .statusKey()
+                }
+                .disabled(model.isCapturing)
+                .accessibilityLabel("Movies")
+                .accessibilityAddTraits(model.takesMovies ? .isSelected : [])
             }
+            if !model.takesMovies { photoStatus }
             Spacer(minLength: 0)
-            Text(String(shotsRemaining))
-                .monospacedDigit()
-                .accessibilityLabel("\(shotsRemaining) shots remaining")
-                .padding(vertical ? .bottom : .trailing, 14)
+            if !model.takesMovies {
+                Text(String(shotsRemaining))
+                    .monospacedDigit()
+                    .accessibilityLabel("\(shotsRemaining) shots remaining")
+                    .padding(vertical ? .bottom : .trailing, 14)
+            }
             BatteryIcon()
         }
         .font(Theme.font(15))
@@ -42,8 +46,21 @@ struct StatusBar: View {
         .padding(vertical ? .vertical : .horizontal, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(BarBackground().ignoresSafeArea())
+        .disabled(model.movieStart != nil)
         .task(id: [Int(model.camera.rawValue), model.photosSaved]) {
             shotsRemaining = await Self.shotsRemaining(for: model.camera)
+        }
+    }
+
+    @ViewBuilder private var photoStatus: some View {
+        Button { model.flash = model.flash.next } label: { FlashIcon(mode: model.camera.hasFlash ? model.flash : .off).statusKey() }
+            .disabled(!model.camera.hasFlash)
+            .accessibilityLabel(model.camera.hasFlash ? "Flash \(model.flash.rawValue)" : "No flash")
+        if model.dateStamp != .off {
+            Text("DATE")
+                .font(Theme.font(11))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
         }
     }
 

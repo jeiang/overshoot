@@ -29,29 +29,38 @@ final class LivePicture {
         layer.isOpaque = true
     }
 
-    /// Call on one queue only.
-    func draw(_ frame: CVPixelBuffer, look: overshoot_look) {
+    /// Call on one queue only. The picture also goes into `movie`, which is ready when `drawn` runs.
+    func draw(_ frame: CVPixelBuffer, look: overshoot_look, into movie: CVPixelBuffer? = nil, drawn: @escaping () -> Void = {}) {
         let width = Int(look.geometry.output_width)
         let height = Int(look.geometry.output_height)
         let size = CGSize(width: width, height: height)
         if layer.drawableSize != size { layer.drawableSize = size }
-        var texture: CVMetalTexture?
-        CVMetalTextureCacheCreateTextureFromImage(
-            nil, textures, frame, nil, .bgra8Unorm_srgb, CVPixelBufferGetWidth(frame), CVPixelBufferGetHeight(frame), 0, &texture
-        )
-        guard let texture, let source = CVMetalTextureGetTexture(texture),
+        let movieTexture = movie.flatMap { texture(of: $0, format: .bgra8Unorm, usage: .shaderWrite) }
+        guard let frameTexture = texture(of: frame, format: .bgra8Unorm_srgb, usage: .shaderRead),
+              let source = CVMetalTextureGetTexture(frameTexture),
               let drawable = layer.nextDrawable(),
               let commands = renderer.commands.makeCommandBuffer()
         else { return }
         let dump = CaptureDump.isEnabled ? dumpTexture(width: width, height: height) : nil
-        renderer.encode(look, source: source, targets: [drawable.texture] + [dump].compactMap { $0 }, into: commands)
+        let targets = [drawable.texture, movieTexture.flatMap(CVMetalTextureGetTexture), dump].compactMap { $0 }
+        renderer.encode(look, source: source, targets: targets, into: commands)
         commands.addCompletedHandler { _ in
             // The camera reuses the frame's memory once nothing holds it.
-            withExtendedLifetime((frame, texture)) {}
+            withExtendedLifetime((frame, frameTexture, movieTexture)) {}
             if let dump { CaptureDump.record(preview: dump) }
+            drawn()
         }
         commands.present(drawable)
         commands.commit()
+    }
+
+    private func texture(of buffer: CVPixelBuffer, format: MTLPixelFormat, usage: MTLTextureUsage) -> CVMetalTexture? {
+        var texture: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(
+            nil, textures, buffer, [kCVMetalTextureUsage: usage.rawValue] as CFDictionary, format,
+            CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &texture
+        )
+        return texture
     }
 
     private func dumpTexture(width: Int, height: Int) -> MTLTexture? {

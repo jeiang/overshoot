@@ -140,7 +140,8 @@ pub fn geometry(
     const source_diagonal = diagonal(source);
     const output_diagonal = diagonal(output);
     const focal_length_35mm = position.focal_length_mm * profile.lens.crop_factor;
-    const crop_wanted = focal_length_35mm_capture / (focal_length_35mm * position.digital);
+    const crop_wanted = sensor_share(profile, output) * focal_length_35mm_capture /
+        (focal_length_35mm * position.digital);
     // Keep the distorted edges inside the source.
     const reach = (1 + @max(k1, 0)) * (1 + aberration) * source_diagonal / output_diagonal;
     const crop = @min(
@@ -160,6 +161,22 @@ pub fn geometry(
         .distortion_k1 = k1,
         .chromatic_aberration = aberration,
     };
+}
+
+/// The diagonal of a picture of this shape cut from the sensor, in sensor diagonals: below 1 for a
+/// movie of another shape than the photo's.
+fn sensor_share(profile: *const Profile, output: Size) f32 {
+    const sensor: Size = .{ .width = profile.native_width, .height = profile.native_height };
+    const long: f32 = @floatFromInt(@max(output.width, output.height));
+    const short: f32 = @floatFromInt(@min(output.width, output.height));
+    const scale = @min(
+        @as(f32, @floatFromInt(sensor.width)) / long,
+        @as(f32, @floatFromInt(sensor.height)) / short,
+    );
+    const share = scale * diagonal(output) / diagonal(sensor);
+    assert(share > 0.5);
+    assert(share < 1.01);
+    return share;
 }
 
 pub fn diagonal(size: Size) f32 {

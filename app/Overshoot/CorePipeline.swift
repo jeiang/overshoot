@@ -17,6 +17,7 @@ struct Camera: Hashable {
         }
     }
     var hasFlash: Bool { info.has_flash != 0 }
+    var hasMovies: Bool { info.movie_frames_per_second != 0 }
     var zoomRatio: Float { info.zoom_ratio }
     var name: String { String(cString: info.name) }
     var badge: String { String(cString: info.badge) }
@@ -42,7 +43,8 @@ extension overshoot_frame {
         flashFired: Bool,
         focalLength35mm: Float,
         temperature: Float,
-        seed: UInt32
+        seed: UInt32,
+        movie: Bool
     ) {
         let exposure = [exposureTime, iso, aperture].map { $0 ?? 0 }
         let known = exposure.allSatisfy { $0.isFinite && $0 > 0 }
@@ -57,7 +59,8 @@ extension overshoot_frame {
             // 26 mm is the main camera of the iPhone 16.
             focal_length_35mm_capture: focalLength35mm.isFinite && focalLength35mm > 0 ? focalLength35mm : 26,
             temperature_k: temperature.isFinite ? max(0, temperature) : 0,
-            seed: seed
+            seed: seed,
+            movie: movie ? 1 : 0
         )
     }
 }

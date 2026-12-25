@@ -4,7 +4,7 @@ import OvershootCore
 import UIKit
 import os
 
-/// Owns the capture session, draws the live picture, and takes photos.
+/// Owns the capture session, draws the live picture, and takes photos and movies.
 /// Session state belongs to `sessionQueue`; what other queues share is behind locks.
 final class CaptureService: NSObject, @unchecked Sendable {
     weak var model: CameraModel?
@@ -13,6 +13,8 @@ final class CaptureService: NSObject, @unchecked Sendable {
     private let sessionQueue = DispatchQueue(label: "co.aidanpinard.overshoot.session")
     private let videoOutput = AVCaptureVideoDataOutput()
     private let photoOutput = AVCapturePhotoOutput()
+    private let soundOutput = AVCaptureAudioDataOutput()
+    private var microphone: AVCaptureDeviceInput?
     private var device: AVCaptureDevice?
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private let previewQueue = DispatchQueue(label: "co.aidanpinard.overshoot.preview")
@@ -28,6 +30,8 @@ final class CaptureService: NSObject, @unchecked Sendable {
     /// How the emulated camera would expose the latest preview frame. Auto flash follows it instead
     /// of the iPhone's own decision, which rarely fires in rooms a compact would light.
     private let exposure = OSAllocatedUnfairLock(initialState: overshoot_exposure())
+    /// Belongs to `previewQueue`. A movie begins with the first frame after `startMovie`.
+    private var movie: Movie?
     /// Photos the camera has not delivered yet, by the unique ID of their settings.
     private var shots: [Int64: Shot] = [:]
 
@@ -37,6 +41,14 @@ final class CaptureService: NSObject, @unchecked Sendable {
         let orientation: Int
         let previewFocalLength35mm: Float
         let backgroundTime: BackgroundTime
+    }
+
+    private struct Movie {
+        let camera: Camera
+        let date: Date
+        let rotation: CGFloat
+        let hasSound: Bool
+        var recorder: MovieRecorder?
     }
 
     func update(settings: CaptureSettings) {
@@ -81,7 +93,11 @@ final class CaptureService: NSObject, @unchecked Sendable {
     }
 
     private func publish(_ state: SessionState) {
-        DispatchQueue.main.async { [weak self] in self?.model?.session = state }
+        DispatchQueue.main.async { [weak self] in
+            self?.model?.session = state
+            // Nothing more comes from a camera that stopped.
+            if case .live = state {} else { self?.model?.stopMovie() }
+        }
     }
 
     /// Asks for camera and Photos access on first use, before a photo depends on them. Returns
@@ -207,6 +223,112 @@ final class CaptureService: NSObject, @unchecked Sendable {
         )
     }
 
+    /// Takes the microphone and the camera's frame rate while the shutter takes movies, and gives both
+    /// back afterwards: a session with a microphone stops the music that other apps play.
+    func prepareForMovies() {
+        Task {
+            let allowed = if settings.movies { await AVCaptureDevice.requestAccess(for: .audio) } else { false }
+            sessionQueue.async { [self] in
+                let settings = settings
+                setMicrophone(on: allowed && settings.movies)
+                setFrameRate(settings.movies ? settings.camera.info.movie_frames_per_second : nil)
+                let hasMicrophone = microphone != nil
+                DispatchQueue.main.async { [weak self] in self?.model?.hasMicrophone = hasMicrophone }
+            }
+        }
+    }
+
+    private func setMicrophone(on: Bool) {
+        guard on != (microphone != nil) else { return }
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        if let microphone {
+            session.removeOutput(soundOutput)
+            session.removeInput(microphone)
+            self.microphone = nil
+        } else if let device = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input), session.canAddOutput(soundOutput) {
+            session.addInput(input)
+            session.addOutput(soundOutput)
+            soundOutput.setSampleBufferDelegate(self, queue: previewQueue)
+            microphone = input
+        }
+    }
+
+    /// Nil restores the format's own rate. iOS throws an exception for a rate that the format lacks.
+    private func setFrameRate(_ rate: UInt32?) {
+        guard let device, (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges
+        if let rate, ranges.contains(where: { $0.minFrameRate <= Double(rate) && Double(rate) <= $0.maxFrameRate }) {
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(rate))
+        } else {
+            device.activeVideoMinFrameDuration = .invalid
+        }
+    }
+
+    @MainActor func startMovie() {
+        let settings = settings
+        sessionQueue.async { [self] in
+            // The frames are upright when the iPhone is.
+            let angle = (rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90) - 90
+            let hasSound = microphone != nil
+            previewQueue.async { [self] in
+                movie = Movie(camera: settings.camera, date: settings.cameraClockDate, rotation: angle * .pi / 180, hasSound: hasSound)
+            }
+        }
+    }
+
+    @MainActor func stopMovie() {
+        let backgroundTime = BackgroundTime()
+        // The same way as startMovie, so that a stop never overtakes its start.
+        sessionQueue.async { [self] in
+            previewQueue.async { [self] in
+                let movie = movie
+                self.movie = nil
+                Task {
+                    do {
+                        guard let movie, let recorder = movie.recorder else { throw CocoaError(.fileWriteUnknown) }
+                        let file = try await recorder.finish()
+                        try PhotoLibrary.save(movie: file, date: movie.date)
+                        await model?.movieSaved()
+                    } catch {
+                        Logger.capture.error("movie failed: \(error)")
+                        finish(.failed("Cannot save the movie"))
+                    }
+                    await backgroundTime.end()
+                }
+            }
+        }
+    }
+
+    /// The movie's recorder, made for the size of the first picture.
+    private func recorder(for look: overshoot_look) -> MovieRecorder? {
+        guard let movie else { return nil }
+        if let recorder = movie.recorder { return recorder }
+        let info = movie.camera.info
+        do {
+            let recorder = try MovieRecorder(.init(
+                width: Int(look.geometry.output_width),
+                height: Int(look.geometry.output_height),
+                framesPerSecond: Int(info.movie_frames_per_second),
+                soundRate: movie.hasSound ? Int(info.movie_sound_rate_hz) : nil,
+                make: String(cString: info.make),
+                model: String(cString: info.model),
+                date: movie.date,
+                rotation: movie.rotation
+            ))
+            self.movie?.recorder = recorder
+            return recorder
+        } catch {
+            Logger.capture.error("cannot record: \(error)")
+            self.movie = nil
+            // Stopping reports it.
+            DispatchQueue.main.async { [weak self] in self?.model?.stopMovie() }
+            return nil
+        }
+    }
+
     /// Equivalents compare diagonals: a 4:3 frame with the 43.27 mm diagonal of 35 mm film is
     /// 34.6 mm wide.
     private func focalLength35mm(_ device: AVCaptureDevice) -> Float {
@@ -257,14 +379,23 @@ final class CaptureService: NSObject, @unchecked Sendable {
     }
 }
 
-extension CaptureService: AVCaptureVideoDataOutputSampleBufferDelegate {
+extension CaptureService: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === soundOutput {
+            movie?.recorder?.append(sound: sampleBuffer)
+            return
+        }
         guard let device, let frame = CMSampleBufferGetImageBuffer(sampleBuffer),
               let (look, metered) = look(for: frame, from: device)
         else { return }
         exposure.withLock { $0 = metered }
         guard !coveredLock.withLock({ $0 }) else { return }
-        livePicture.draw(frame, look: look)
+        let time = sampleBuffer.presentationTimeStamp
+        if let recorder = recorder(for: look), let picture = recorder.buffer(at: time) {
+            livePicture.draw(frame, look: look, into: picture) { recorder.append(picture, at: time) }
+        } else {
+            livePicture.draw(frame, look: look)
+        }
         if !hasDrawn {
             hasDrawn = true
             DispatchQueue.main.async { [weak self] in self?.model?.hasLivePicture = true }
@@ -286,18 +417,20 @@ extension CaptureService: AVCaptureVideoDataOutputSampleBufferDelegate {
             row_bytes: UInt32(CVPixelBufferGetBytesPerRow(frame))
         )
         frameCounter &+= 1
-        var settings = overshoot_frame(
-            settings: self.settings,
+        let settings = settings
+        var frame = overshoot_frame(
+            settings: settings,
             exposureTime: Float(device.exposureDuration.seconds),
             iso: device.iso,
             aperture: device.lensAperture,
             flashFired: false,
             focalLength35mm: focalLength35mm(device),
             temperature: temperature(device),
-            seed: frameCounter
+            seed: frameCounter,
+            movie: settings.movies
         )
         var look = overshoot_look()
-        let exposure = overshoot_preview_look(&source, &settings, LivePicture.widthMax, LivePicture.heightMax, &look)
+        let exposure = overshoot_preview_look(&source, &frame, LivePicture.widthMax, LivePicture.heightMax, &look)
         return (look, exposure)
     }
 

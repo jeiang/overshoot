@@ -42,14 +42,19 @@ let source = texture(device, .bgra8Unorm_srgb, width: sourceWidth, height: sourc
 source.replace(
     region: MTLRegionMake2D(0, 0, sourceWidth, sourceHeight), mipmapLevel: 0, withBytes: pixels, bytesPerRow: sourceWidth * 4
 )
-let pipeline = overshoot_preview_create(boxWidth, boxHeight, 4)
+let viewfinder = overshoot_preview_create(boxWidth, boxHeight, 4)
+let movies = overshoot_preview_create(720, 1280, 4)
 var failed = false
 
 for camera in 0..<overshoot_camera_count() {
-    for (zoom, iso) in [(Float(0), Float(50)), (0.5, 400), (1, 3200)] {
+    let info = overshoot_camera_info_get(camera)
+    for (zoom, iso, movie) in [(Float(0), Float(50), UInt32(0)), (0.5, 400, 0), (1, 3200, 0), (0, 200, 1)] {
+        if movie == 1, info.movie_frames_per_second == 0 { continue }
+        let pipeline = movie == 1 ? movies : viewfinder
         var frame = overshoot_frame(
             camera: camera, zoom: zoom, metadata_valid: 1, exposure_time_s: 1.0 / 100, iso: iso, aperture: 1.6,
-            flash_fired: 0, focal_length_35mm_capture: 26, temperature_k: 3400, seed: camera + 1
+            flash_fired: 0, focal_length_35mm_capture: 26, temperature_k: 3400, seed: camera + 1,
+            movie: movie
         )
         var result = overshoot_result()
         var look = overshoot_look()
@@ -82,7 +87,7 @@ for camera in 0..<overshoot_camera_count() {
         failed = failed || !passes
         print(String(
             format: "%@ %-14s zoom %.1f %dx%d: mean difference %.3f, more than 3 levels %.3f%%, GPU %.2f ms",
-            passes ? "ok  " : "FAIL", (String(cString: overshoot_camera_info_get(camera).cli_name) as NSString).utf8String!,
+            passes ? "ok  " : "FAIL", (String(cString: info.cli_name) as NSString).utf8String!,
             zoom, width, height, mean, far * 100, (buffer.gpuEndTime - buffer.gpuStartTime) * 1000
         ))
     }

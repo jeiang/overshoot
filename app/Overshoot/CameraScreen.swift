@@ -62,6 +62,10 @@ struct CameraScreen: View {
             GalleryScreen { galleryOpen = false }
                 .environment(model)
         }
+        // iOS takes the video encoder away in the background, so the movie ends before.
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { model.stopMovie() }
+        }
         .onChange(of: viewfinderVisible, initial: true) { _, visible in
             if visible { model.capture.start() } else { model.capture.stop() }
         }

@@ -7,6 +7,8 @@ typedef struct overshoot_pipeline overshoot_pipeline;
 
 /* Cameras are the values 0 .. overshoot_camera_count() - 1; src/profiles.zig defines them. */
 typedef struct {
+    const char *make;
+    const char *model;
     const char *name;
     const char *badge;
     const char *cli_name;
@@ -18,9 +20,11 @@ typedef struct {
     float zoom_ratio;
     float file_megabytes_average;
     uint32_t has_flash;
-    uint32_t has_movies;
     /* The date stamp's style: 0 is none, 1 Canon's, 2 Nikon's. */
     uint32_t stamp;
+    /* 0 for a camera without movies. */
+    uint32_t movie_frames_per_second;
+    uint32_t movie_sound_rate_hz;
 } overshoot_camera_info;
 
 typedef struct {
@@ -34,6 +38,8 @@ typedef struct {
     float focal_length_35mm_capture;
     float temperature_k;
     uint32_t seed;
+    /* 1 for a preview frame of a movie, which has the size that the camera records. */
+    uint32_t movie;
 } overshoot_frame;
 
 typedef struct {

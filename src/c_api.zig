@@ -25,6 +25,8 @@ fn panic_abort(message: []const u8, first_trace_address: ?usize) noreturn {
 }
 
 const CameraInfo = extern struct {
+    make: [*:0]const u8,
+    model: [*:0]const u8,
     name: [*:0]const u8,
     badge: [*:0]const u8,
     cli_name: [*:0]const u8,
@@ -35,8 +37,9 @@ const CameraInfo = extern struct {
     zoom_ratio: f32,
     file_megabytes_average: f32,
     has_flash: u32,
-    has_movies: u32,
     stamp: u32,
+    movie_frames_per_second: u32,
+    movie_sound_rate_hz: u32,
 };
 
 const FrameC = extern struct {
@@ -50,6 +53,7 @@ const FrameC = extern struct {
     focal_length_35mm_capture: f32,
     temperature_k: f32,
     seed: u32,
+    movie: u32,
 };
 
 const SourceBgra8C = extern struct {
@@ -95,6 +99,8 @@ export fn overshoot_camera_info_get(camera: u32) CameraInfo {
     const profile = profiles.profile_for(camera_from(camera));
     assert(profile.name.len > 0);
     return .{
+        .make = profile.make.ptr,
+        .model = profile.model.ptr,
         .name = profile.name.ptr,
         .badge = profile.badge.ptr,
         .cli_name = profile.cli_name.ptr,
@@ -105,8 +111,9 @@ export fn overshoot_camera_info_get(camera: u32) CameraInfo {
         .zoom_ratio = profile.lens.zoom_ratio(),
         .file_megabytes_average = profile.file_megabytes_average,
         .has_flash = @intFromBool(profile.flash != null),
-        .has_movies = @intFromBool(profile.has_movies),
         .stamp = @backingInt(profile.stamp),
+        .movie_frames_per_second = if (profile.movie) |movie| movie.frames_per_second else 0,
+        .movie_sound_rate_hz = if (profile.movie) |movie| movie.sound_rate_hz else 0,
     };
 }
 
@@ -163,6 +170,7 @@ export fn overshoot_pipeline_destroy(pipeline: ?*Pipeline) void {
 fn frame_from(frame: *const FrameC) pipeline_module.Frame {
     assert(frame.metadata_valid <= 1);
     assert(frame.flash_fired <= 1);
+    assert(frame.movie <= 1);
     return .{
         .camera = camera_from(frame.camera),
         .zoom = frame.zoom,
@@ -176,6 +184,7 @@ fn frame_from(frame: *const FrameC) pipeline_module.Frame {
         .focal_length_35mm_capture = frame.focal_length_35mm_capture,
         .temperature_k = frame.temperature_k,
         .seed = frame.seed,
+        .movie = frame.movie == 1,
     };
 }
 

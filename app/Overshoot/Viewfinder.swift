@@ -12,7 +12,7 @@ struct Viewfinder: View {
             ZStack {
                 Color.black
                 content(size: geometry.size)
-                if showsLivePicture {
+                if showsLivePicture, model.movieStart == nil {
                     AFFrame(locked: model.isCapturing)
                 }
                 if model.isCapturing {
@@ -24,10 +24,14 @@ struct Viewfinder: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .overlay(alignment: .trailing) {
-                if showsLivePicture, !model.isCapturing { ZoomBar(height: min(180, geometry.size.height * 0.6)) }
+                if showsLivePicture, !model.isCapturing, model.movieStart == nil { ZoomBar(height: min(180, geometry.size.height * 0.6)) }
+            }
+            .overlay(alignment: .topLeading) {
+                if showsLivePicture, model.takesMovies { MovieStatus(start: model.movieStart, hasSound: model.hasMicrophone) }
             }
             .contentShape(Rectangle())
-            .gesture(pinch)
+            // The compacts' lenses hold still during a movie.
+            .gesture(pinch, isEnabled: model.movieStart == nil)
             .onTapGesture { model.dismissReview() }
         }
         .clipped()
@@ -80,6 +84,28 @@ struct Viewfinder: View {
             .foregroundStyle(.white)
             .multilineTextAlignment(.center)
             .padding(24)
+    }
+}
+
+/// The running movie's red dot and length, and whether it has sound.
+private struct MovieStatus: View {
+    let start: Date?
+    let hasSound: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let start {
+                Circle().fill(Theme.warning).frame(width: 12, height: 12)
+                Text(timerInterval: start...Date.distantFuture, countsDown: false).monospacedDigit()
+            } else {
+                Text("STBY")
+            }
+            if !hasSound { Image(systemName: "mic.slash.fill").accessibilityLabel("No sound. Allow the microphone in Settings.") }
+        }
+        .font(Theme.font(15))
+        .foregroundStyle(.white)
+        .shadow(color: .black, radius: 0, x: 1, y: 1)
+        .padding(12)
     }
 }
 

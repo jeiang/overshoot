@@ -122,6 +122,13 @@ pub const Exif = struct {
 
 pub const Jpeg = struct { tables: jpeg.Tables, subsampling: jpeg.Subsampling };
 
+pub const Movie = struct {
+    width: u32 = 640,
+    height: u32 = 480,
+    frames_per_second: u32 = 30,
+    sound_rate_hz: u32,
+};
+
 /// The date the camera prints into its photos.
 pub const Stamp = enum(u32) { none = 0, canon = 1, nikon = 2 };
 
@@ -204,7 +211,8 @@ pub const Profile = struct {
     exif: Exif,
     file_megabytes_average: f32,
     stamp: Stamp = .none,
-    has_movies: bool = true,
+    /// Null for a camera without movies.
+    movie: ?Movie,
 };
 
 /// Colour, tone and noise are its near-twin's, the A3300 IS with the same 16 MP CCD.
@@ -278,6 +286,12 @@ pub const canon_a3400: Profile = .{
         .exposure_program = null,
     },
     .file_megabytes_average = 4.0,
+    .movie = .{
+        .width = 1280,
+        .height = 720,
+        .frames_per_second = 25,
+        .sound_rate_hz = 12_000,
+    },
     .stamp = .canon,
 };
 
@@ -355,6 +369,7 @@ pub const coolpix_washed_out: Profile = .{
     .jpeg = coolpix_l11_jpeg,
     .exif = coolpix_l11_exif,
     .file_megabytes_average = 1.5,
+    .movie = .{ .sound_rate_hz = 8000 },
 };
 
 /// The camera as it was: normal exposure, strong colour with muted yellows, and a lens that bends
@@ -412,6 +427,7 @@ pub const nikon_l11: Profile = .{
     .jpeg = coolpix_l11_jpeg,
     .exif = coolpix_l11_exif,
     .file_megabytes_average = 1.5,
+    .movie = .{ .sound_rate_hz = 8000 },
     .stamp = .nikon,
 };
 
@@ -482,7 +498,7 @@ pub const leica_m9: Profile = .{
         .flash_absent = 0,
     },
     .file_megabytes_average = 2.9,
-    .has_movies = false,
+    .movie = null,
 };
 
 /// The enthusiasts' compact: SuperFine files, crisp sharpening and little falloff.
@@ -555,6 +571,7 @@ pub const canon_g9: Profile = .{
         .exposure_program = null,
     },
     .file_megabytes_average = 4.9,
+    .movie = .{ .sound_rate_hz = 44_100 },
 };
 
 /// The phone with a xenon flash: hazy shadows, cyan skies, coarse colour noise and the hardest
@@ -624,6 +641,12 @@ pub const sony_ericsson_k800i: Profile = .{
         .has_focal_length = false,
     },
     .file_megabytes_average = 0.7,
+    .movie = .{
+        .width = 176,
+        .height = 144,
+        .frames_per_second = 15,
+        .sound_rate_hz = 8000,
+    },
 };
 
 /// Contrasty and oversharpened, with a pinkish cast and an LED that lights a metre.
@@ -691,6 +714,7 @@ pub const nokia_n95: Profile = .{
         .metering_mode = null,
     },
     .file_megabytes_average = 0.85,
+    .movie = .{ .sound_rate_hz = 48_000 },
 };
 
 /// The PowerShot SD1000 in America: slightly warm, contrasty and saturated.
@@ -761,6 +785,7 @@ pub const canon_ixus_70: Profile = .{
         .exposure_program = null,
     },
     .file_megabytes_average = 2.7,
+    .movie = .{ .sound_rate_hz = 44_100 },
 };
 
 /// The standard tables with coarser steps for the average of each block.
@@ -838,6 +863,7 @@ pub const fujifilm_f30: Profile = .{
         .software = "Digital Camera FinePix F30     Ver1.02",
     },
     .file_megabytes_average = 1.6,
+    .movie = .{ .sound_rate_hz = 16_000 },
 };
 
 /// Bright, saturated and warm under light bulbs.
@@ -908,6 +934,7 @@ pub const sony_w80: Profile = .{
         .version = "0221",
     },
     .file_megabytes_average = 2.4,
+    .movie = .{ .sound_rate_hz = 32_000 },
 };
 
 /// The 6 MP reflex with its 18-55 mm kit lens. It keeps the full yellow of light bulbs.
@@ -983,7 +1010,7 @@ pub const nikon_d40: Profile = .{
         .has_focal_length_35mm = true,
     },
     .file_megabytes_average = 2.3,
-    .has_movies = false,
+    .movie = null,
 };
 
 /// Yellow-green, contrasty, barely sharpened, and grainy in any light.
@@ -1047,6 +1074,7 @@ pub const iphone_3gs: Profile = .{
         .metering_mode = 1,
     },
     .file_megabytes_average = 1.2,
+    .movie = .{ .sound_rate_hz = 44_100 },
 };
 
 /// Bright, saturated and contrasty, with fine grain that noise reduction leaves alone.
@@ -1110,6 +1138,7 @@ pub const iphone_4: Profile = .{
         .version = "0221",
     },
     .file_megabytes_average = 1.9,
+    .movie = .{ .width = 1280, .height = 720, .sound_rate_hz = 44_100 },
 };
 
 /// Cool colour, and noise reduction that smears fine detail.
@@ -1174,6 +1203,7 @@ pub const galaxy_s: Profile = .{
         .flash_absent = 0x10,
     },
     .file_megabytes_average = 1.5,
+    .movie = .{ .width = 1280, .height = 720, .sound_rate_hz = 8000 },
 };
 
 /// Contrasty and clean, with a magenta middle, green corners and brown light bulbs.
@@ -1241,6 +1271,7 @@ pub const galaxy_s2: Profile = .{
         .metering_mode = 2,
     },
     .file_megabytes_average = 3.3,
+    .movie = .{ .width = 1280, .height = 720, .sound_rate_hz = 44_100 },
 };
 
 /// Every profile, by camera.

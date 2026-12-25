@@ -29,9 +29,20 @@ enum PhotoLibrary {
         return album
     }
 
-    /// Saves the photos into the album, creating the album on first use. Blocks; call off the
-    /// main thread after `authorize`.
+    /// Saves the photos into the album. Blocks; call off the main thread after `authorize`.
     static func save(_ photos: [Data], date: Date) throws {
+        try add(date: date, photos.map { photo in { $0.addResource(with: .photo, data: photo, options: nil) } })
+    }
+
+    /// Moves the file into the album. Blocks; call off the main thread after `authorize`.
+    static func save(movie: URL, date: Date) throws {
+        let options = PHAssetResourceCreationOptions()
+        options.shouldMoveFile = true
+        try add(date: date, [{ $0.addResource(with: .video, fileURL: movie, options: options) }])
+    }
+
+    /// Adds one asset per closure, creating the album on first use.
+    private static func add(date: Date, _ assets: [(PHAssetCreationRequest) -> Void]) throws {
         let existing = album()
         var createdAlbum: PHObjectPlaceholder?
         try PHPhotoLibrary.shared().performChangesAndWait {
@@ -44,9 +55,9 @@ enum PhotoLibrary {
                 albumRequest = request
             }
             var created: [PHObjectPlaceholder] = []
-            for photo in photos {
+            for addResource in assets {
                 let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, data: photo, options: nil)
+                addResource(request)
                 request.creationDate = date
                 if let placeholder = request.placeholderForCreatedAsset { created.append(placeholder) }
             }
@@ -84,6 +95,17 @@ enum PhotoLibrary {
         return await withCheckedContinuation { continuation in
             PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: mode, options: options) { image, _ in
                 continuation.resume(returning: image)
+            }
+        }
+    }
+
+    /// Without `download`, nil for a movie that is only in iCloud.
+    static func movie(for asset: PHAsset, download: Bool) async -> AVAsset? {
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = download
+        return await withCheckedContinuation { continuation in
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { movie, _, _ in
+                continuation.resume(returning: movie)
             }
         }
     }

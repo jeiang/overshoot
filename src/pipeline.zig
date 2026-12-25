@@ -68,6 +68,8 @@ pub const Frame = struct {
     focal_length_35mm_capture: f32,
     temperature_k: f32,
     seed: u32,
+    /// A preview frame of a movie, in the size that the camera records.
+    movie: bool,
 };
 
 pub const SourceBgra8 = struct {
@@ -183,11 +185,10 @@ pub const Pipeline = struct {
     ) Result {
         assert(pipeline.options.kind == .preview);
         const decoder: SourceSrgb8 = .init(&source);
-        const size = look_module.fitted_size(
-            profiles.profile_for(frame.camera),
-            pipeline.options.output_width_max,
-            pipeline.options.output_height_max,
-        );
+        const size = preview_size(source, frame, .{
+            .width = pipeline.options.output_width_max,
+            .height = pipeline.options.output_height_max,
+        });
         const resolved = resolve_look(SourceSrgb8, &decoder, frame, size, .preview);
         return process(SourceSrgb8, pipeline, &decoder, &resolved, 0);
     }
@@ -199,6 +200,7 @@ pub const Pipeline = struct {
         frame: *const Frame,
     ) Result {
         assert(pipeline.options.kind == .still);
+        assert(!frame.movie);
         const profile = profiles.profile_for(frame.camera);
         const decoder: SourceF16 = .{
             .pixels = pipeline.staging(source_width, source_height),
@@ -248,12 +250,20 @@ pub const Pipeline = struct {
 /// How a preview frame should look, without rendering it.
 pub fn preview_look(source: SourceBgra8, frame: *const Frame, box: Size) Resolved {
     const decoder: SourceSrgb8 = .init(&source);
-    const size = look_module.fitted_size(
-        profiles.profile_for(frame.camera),
-        box.width,
-        box.height,
-    );
-    return resolve_look(SourceSrgb8, &decoder, frame, size, .preview);
+    return resolve_look(SourceSrgb8, &decoder, frame, preview_size(source, frame, box), .preview);
+}
+
+/// The viewfinder fits the box. A movie has its own size, turned as the source is.
+fn preview_size(source: SourceBgra8, frame: *const Frame, box: Size) Size {
+    assert(source.width > 0);
+    assert(source.height > 0);
+    const profile = profiles.profile_for(frame.camera);
+    if (!frame.movie) return look_module.fitted_size(profile, box.width, box.height);
+    const movie = profile.movie.?;
+    return if (source.height > source.width)
+        .{ .width = movie.height, .height = movie.width }
+    else
+        .{ .width = movie.width, .height = movie.height };
 }
 
 pub const Resolved = struct { look: Look, virtual: exposure.Virtual };
@@ -1221,6 +1231,7 @@ test "tone: monotonic from the black lift to 1" {
             },
             .focal_length_35mm_capture = 26,
             .temperature_k = 0,
+            .movie = false,
             .seed = 0,
         }, .{ .width = 48, .height = 64 });
         const lift = profiles.profile_for(camera).tone_black_lift;
@@ -1303,6 +1314,7 @@ fn render_test_preview(thread_count: u32, seed: u32, output: []u8) !void {
         },
         .focal_length_35mm_capture = 26,
         .temperature_k = 3200,
+        .movie = false,
         .seed = seed,
     };
     const result = pipeline.process_preview(.{

@@ -43,6 +43,8 @@ struct CaptureSettings {
     var dateStamp: DateStampMode = .date
     var clockOffsetSeconds: Double = 0
     var facebookCopy = false
+    /// The shutter takes movies, and the viewfinder shows their picture.
+    var movies = false
 
     var cameraClockDate: Date { Date().addingTimeInterval(clockOffsetSeconds) }
 }
@@ -57,8 +59,20 @@ final class CameraModel {
             Self.defaults.set(Int(camera.rawValue), forKey: "camera")
             if camera != oldValue { zoom = 0 }
             publishSettings()
+            if takesMovies { takesMovies = camera.hasMovies }
         }
     }
+    /// The shutter starts and stops a movie instead of taking photos.
+    var takesMovies = false {
+        didSet {
+            publishSettings()
+            capture.prepareForMovies()
+        }
+    }
+    /// When the running movie began.
+    private(set) var movieStart: Date?
+    /// Without the microphone movies have no sound.
+    var hasMicrophone = true
     var zoom: Float = 0 {
         didSet {
             lightZoomBar()
@@ -139,16 +153,28 @@ final class CameraModel {
             flash: flash,
             dateStamp: dateStamp,
             clockOffsetSeconds: clockOffsetSeconds,
-            facebookCopy: facebookCopy
+            facebookCopy: facebookCopy,
+            movies: takesMovies && camera.hasMovies
         ))
     }
 
     var isCapturing: Bool { if case .capturing = shot { true } else { false } }
 
-    /// Takes a photo. A review on screen gives way to it, as on a real compact.
+    /// Takes a photo, or starts or stops a movie. A review on screen gives way to it, as on a real
+    /// compact.
     func shutter() {
         guard case .live = session, !isCapturing else { return }
         reviewEnd?.cancel()
+        if takesMovies {
+            shot = nil
+            if movieStart == nil {
+                movieStart = Date()
+                capture.startMovie()
+            } else {
+                stopMovie()
+            }
+            return
+        }
         shot = .capturing
         capture.capturePhoto()
     }
@@ -165,6 +191,17 @@ final class CameraModel {
             try? await Task.sleep(for: .seconds(2))
             if !Task.isCancelled { shot = nil }
         }
+    }
+
+    func stopMovie() {
+        guard movieStart != nil else { return }
+        movieStart = nil
+        capture.stopMovie()
+    }
+
+    func movieSaved() {
+        photosSaved += 1
+        Task { await loadLastThumbnail() }
     }
 
     func dismissReview() {
