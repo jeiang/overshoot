@@ -88,10 +88,10 @@ enum PhotoLibrary {
         }
     }
 
-    /// The original JPEG bytes, for sharing and for reading the camera model from EXIF.
-    static func data(for asset: PHAsset) async -> Data? {
+    /// The original JPEG bytes. Without `download`, nil for a photo that is only in iCloud.
+    static func data(for asset: PHAsset, download: Bool) async -> Data? {
         let options = PHImageRequestOptions()
-        options.isNetworkAccessAllowed = true
+        options.isNetworkAccessAllowed = download
         options.version = .original
         return await withCheckedContinuation { continuation in
             PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in

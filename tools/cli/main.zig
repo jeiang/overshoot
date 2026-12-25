@@ -224,14 +224,14 @@ fn render(gpa: std.mem.Allocator, io: std.Io, options: *const RenderOptions) !vo
         .seed = options.seed,
     };
     const result = pipeline.process_still(size.width, size.height, &frame);
-    const profile = profiles.profile_for(frame.camera);
-    image_io.encode_jpeg_rgba8(
-        output,
-        result.output_rgba,
-        result.output_width,
-        result.output_height,
-        profile.jpeg_quality,
-    ) catch |err| fail("{s}: {t}", .{ output, err });
+    const file = pipeline.encode_jpeg(&.{
+        .orientation = 1,
+        .timestamp = "2007:07:07 07:07:07",
+        .flash_mode = .auto,
+    }) catch |err| fail("{s}: {t}", .{ output, err });
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = file }) catch |err| {
+        fail("{s}: {t}", .{ output, err });
+    };
     if (options.facebook) |facebook| {
         image_io.write_facebook_copy(output, facebook) catch |err| fail("{s}: {t}", .{
             facebook,
@@ -339,4 +339,43 @@ test "percentile: picks the bin that reaches the fraction" {
     try std.testing.expectEqual(@as(f64, 0.125), percentile(&histogram, 100, 0.05));
     try std.testing.expectEqual(@as(f64, 0.375), percentile(&histogram, 100, 0.5));
     try std.testing.expectEqual(@as(f64, 0.875), percentile(&histogram, 100, 0.995));
+}
+
+test "jpeg: ImageIO decodes what the encoder wrote" {
+    // Goal: photos are never corrupt. Method: encode a noisy gradient whose sides are no multiple
+    // of a block, decode it with ImageIO and compare the pixels.
+    const width = 1003;
+    const height = 757;
+    const gpa = std.testing.allocator;
+    const pixels = try gpa.alloc(u8, width * height * 4);
+    defer gpa.free(pixels);
+    var random: std.Random.DefaultPrng = .init(1);
+    for (pixels, 0..) |*byte, index| {
+        const x = index / 4 % width;
+        const y = index / 4 / width;
+        const ramps = [4]usize{ x * 255 / width, y * 255 / height, (x + y) * 255 / 1760, 255 };
+        const noise = random.random().uintLessThan(u8, 9);
+        byte.* = @intCast(@min(ramps[index % 4] + noise, 255));
+    }
+    const bytes = try gpa.alloc(u8, width * height * 20);
+    defer gpa.free(bytes);
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    for (std.enums.values(overshoot.jpeg.Subsampling)) |subsampling| {
+        const tables = overshoot.jpeg.scaled_tables(6, .nearest);
+        const image: overshoot.jpeg.Image = .{ .rgba = pixels, .width = width, .height = height };
+        const file = try overshoot.jpeg.encode(&image, &tables, subsampling, "", bytes);
+        try directory.dir.writeFile(std.testing.io, .{ .sub_path = "a.jpg", .data = file });
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const length = try directory.dir.realPathFile(std.testing.io, "a.jpg", &path_buffer);
+        path_buffer[length] = 0;
+        const size, const decoded = try image_io.decode_srgb8(gpa, path_buffer[0..length :0]);
+        defer gpa.free(decoded);
+        try std.testing.expectEqual(image_io.Size{ .width = width, .height = height }, size);
+        var difference: u64 = 0;
+        for (pixels, decoded, 0..) |before, after, index| {
+            if (index % 4 != 3) difference += @abs(@as(i32, before) - after);
+        }
+        try std.testing.expect(difference < 3 * 3 * width * height);
+    }
 }

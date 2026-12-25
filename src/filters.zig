@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Look = @import("look.zig").Look;
 
 pub const kernel_radius_max: u32 = 32;
 pub const Kernel = [2 * kernel_radius_max + 1]f32;
@@ -326,6 +327,67 @@ pub fn normal_approx(h: U) V {
     assert(@reduce(.Max, result) <= 3.47);
     return result;
 }
+
+/// Luma, blue and red difference noise for pixels of this luma. Measured on eight cameras, it peaks
+/// in dark mid-tones, fades in the highlights and comes in cells wider than a pixel.
+pub fn grain(look: *const Look, luma: V, x: u32, y: u32) [3]V {
+    const y_unit = @min(@max(luma, splat(0)), splat(1));
+    const shadows = @min(splat(0.6) + splat(2.2) * y_unit, splat(1));
+    const t = @min(@max((y_unit - splat(0.3)) / splat(0.6), splat(0)), splat(1));
+    const strength = shadows * (splat(1) - splat(0.65) * t * t * (splat(3) - splat(2) * t));
+    const fine: Cells = .init(look.seed, look.noise_luma_cell_px, x, y);
+    const blotches: Cells = .init(look.seed +% 1, look.noise_chroma_cell_px, x, y);
+    return .{
+        splat(look.noise_luma) * strength * fine.normal(0),
+        splat(look.noise_chroma) * strength * blotches.normal(0),
+        splat(look.noise_chroma) * strength * blotches.normal(1),
+    };
+}
+
+/// The four noise cells around each pixel. Cells one pixel wide make white noise.
+const Cells = struct {
+    positions: [4]U,
+    weights: [4]V,
+
+    fn init(seed: u32, cell_px: f32, x: u32, y: u32) Cells {
+        assert(cell_px >= 1);
+        // Half a cell is added to both axes so that no cell index is negative.
+        const u = (splat(@floatFromInt(x)) + pixel_centres) / splat(cell_px) + splat(0.5);
+        const v = (@as(f32, @floatFromInt(y)) + 0.5) / cell_px + 0.5;
+        const column: U = @intFromFloat(u);
+        const line: u32 = @intFromFloat(v);
+        const tx = u - @floor(u);
+        const ty = v - @floor(v);
+        // Interpolation averages noise away where a pixel sits between cells: scale it back.
+        const columns = tx * tx + (splat(1) - tx) * (splat(1) - tx);
+        const lines = ty * ty + (1 - ty) * (1 - ty);
+        const scale = splat(1) / @sqrt(columns * splat(lines));
+        const next = column + @as(U, @splat(1));
+        return .{
+            .positions = .{
+                noise_position(seed, column, line),
+                noise_position(seed, next, line),
+                noise_position(seed, column, line + 1),
+                noise_position(seed, next, line + 1),
+            },
+            .weights = .{
+                scale * (splat(1) - tx) * splat(1 - ty),
+                scale * tx * splat(1 - ty),
+                scale * (splat(1) - tx) * splat(ty),
+                scale * tx * splat(ty),
+            },
+        };
+    }
+
+    fn normal(cells: *const Cells, channel: u32) V {
+        assert(channel < 2);
+        var sum = splat(0);
+        for (cells.positions, cells.weights) |position, weight| {
+            sum += normal_approx(noise_channel(position, channel)) * weight;
+        }
+        return sum;
+    }
+};
 
 test "gaussian_kernel: normalized, capped, and a copy below sigma 0.3" {
     // Goal: kernel invariants. Method: check sums and radii at small, normal and huge sigma.

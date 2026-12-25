@@ -61,7 +61,7 @@ final class CameraModel {
     }
     var zoom: Float = 0 {
         didSet {
-            zoomBarVisibleUntil = Date().addingTimeInterval(1.5)
+            lightZoomBar()
             publishSettings()
         }
     }
@@ -89,12 +89,14 @@ final class CameraModel {
     /// Grows with every saved photo; what shows the album or the free space refreshes on it.
     private(set) var photosSaved = 0
     var previewImage: CGImage?
-    var zoomBarVisibleUntil = Date.distantPast
+    /// The zoom bar lights up while zooming and dims 1.5 s later.
+    private(set) var zoomBarLit = false
     /// The newest photo in the Overshoot album, shown on the gallery key.
     var lastThumbnail: UIImage?
 
     @ObservationIgnored let capture = CaptureService()
     @ObservationIgnored private var reviewEnd: Task<Void, Never>?
+    @ObservationIgnored private var zoomBarDim: Task<Void, Never>?
 
     var cameraClockDate: Date { Date().addingTimeInterval(clockOffsetSeconds) }
 
@@ -107,6 +109,15 @@ final class CameraModel {
         capture.model = self
         publishSettings()
         DispatchQueue.global(qos: .utility).async { CaptureDump.removeOldDumpsUnlessEnabled() }
+    }
+
+    private func lightZoomBar() {
+        zoomBarLit = true
+        zoomBarDim?.cancel()
+        zoomBarDim = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { zoomBarLit = false }
+        }
     }
 
     private func publishSettings() {

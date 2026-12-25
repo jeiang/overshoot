@@ -200,6 +200,7 @@ final class CaptureService: NSObject, @unchecked Sendable {
             let settings = self.settings
             let photoSettings = makePhotoSettings()
             let flash: AVCaptureDevice.FlashMode = switch settings.flash {
+            case _ where !settings.camera.hasFlash: .off
             case .auto: flashNeeded.withLock { $0 } ? .on : .off
             case .on: .on
             case .off: .off
@@ -352,14 +353,15 @@ final class BackgroundTime {
 enum RGBAImage {
     /// Copies RGBA8 pixels into a new `CGImage`.
     static func make(_ pixels: UnsafePointer<UInt8>, width: Int, height: Int) -> CGImage? {
-        guard let context = context(width: width, height: height), let data = context.data else { return nil }
+        guard let context = context(nil, width: width, height: height), let data = context.data else { return nil }
         data.copyMemory(from: pixels, byteCount: width * height * 4)
         return context.makeImage()
     }
 
-    static func context(width: Int, height: Int) -> CGContext? {
+    /// Draws into `pixels`, or into its own memory without them.
+    static func context(_ pixels: UnsafeMutablePointer<UInt8>?, width: Int, height: Int) -> CGContext? {
         CGContext(
-            data: nil,
+            data: pixels,
             width: width,
             height: height,
             bitsPerComponent: 8,

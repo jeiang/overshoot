@@ -191,7 +191,7 @@ private struct PhotoViewer: View {
 
     private func loadCameraName() async {
         cameraName = ""
-        guard let asset, let data = await PhotoLibrary.data(for: asset), !Task.isCancelled else { return }
+        guard let asset, let data = await PhotoLibrary.data(for: asset, download: false), !Task.isCancelled else { return }
         if let source = CGImageSourceCreateWithData(data as CFData, nil),
            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
            let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
@@ -221,7 +221,7 @@ private struct SharedPhoto: Transferable {
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .jpeg) { photo in
-            guard let data = await PhotoLibrary.data(for: photo.asset) else { throw CocoaError(.fileReadUnknown) }
+            guard let data = await PhotoLibrary.data(for: photo.asset, download: true) else { throw CocoaError(.fileReadUnknown) }
             let name = "Overshoot-\(photo.asset.localIdentifier.prefix(8)).jpg"
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
             try data.write(to: url)

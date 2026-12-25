@@ -9,14 +9,16 @@ struct Camera: Hashable {
 
     var info: overshoot_camera_info { overshoot_camera_info_get(rawValue) }
     var hasDateStamp: Bool { info.has_date_stamp != 0 }
-    var zoomRatio: Float { info.focal_length_35mm_tele / info.focal_length_35mm_wide }
-    var make: String { String(cString: info.make) }
-    var model: String { String(cString: info.model) }
+    var hasFlash: Bool { info.has_flash != 0 }
+    var zoomRatio: Float { info.zoom_ratio }
     var name: String { String(cString: info.name) }
     var badge: String { String(cString: info.badge) }
     var cliName: String { String(cString: info.cli_name) }
 
     var next: Camera { Self.all[(Int(rawValue) + 1) % Self.all.count] }
+
+    /// The magnification the lens really reaches: most zooms rest only at fixed positions.
+    func zoomRatio(at zoom: Float) -> Float { overshoot_camera_zoom_ratio(rawValue, zoom) }
 }
 
 extension overshoot_frame {
@@ -77,11 +79,12 @@ final class PreviewPipeline {
     }
 }
 
-/// The full-resolution pipeline (about 450 MB). Created at the first capture and released when
-/// the app goes to the background or iOS runs low on memory.
+/// The full-resolution pipeline (about 450 MB). Created for a photo, kept for the next one of a
+/// burst, and released after 30 idle seconds, in the background or when iOS runs low on memory.
 final class StillPipeline {
     static let queue = DispatchQueue(label: "co.aidanpinard.overshoot.still")
     private static var shared: StillPipeline?
+    private static var idleRelease: DispatchWorkItem?
 
     static let stagingWidthMax = 4032
     static let stagingHeightMax = 3024
@@ -95,6 +98,10 @@ final class StillPipeline {
     /// Call on `queue` only. Returns nil when the memory is not available.
     static func acquire() -> StillPipeline? {
         dispatchPrecondition(condition: .onQueue(queue))
+        idleRelease?.cancel()
+        let release = DispatchWorkItem { shared = nil }
+        idleRelease = release
+        queue.asyncAfter(deadline: .now() + 30, execute: release)
         if let shared { return shared }
         guard let pipeline = overshoot_still_create(5) else { return nil }
         shared = StillPipeline(pipeline: pipeline)
@@ -115,5 +122,25 @@ final class StillPipeline {
         var result = overshoot_result()
         overshoot_still_process(pipeline, UInt32(width), UInt32(height), &frame, &result)
         return result
+    }
+
+    /// The last photo, with what was drawn on it, as the file its camera would write.
+    func encode(orientation: Int, date: Date, flash: FlashMode) -> Data? {
+        dispatchPrecondition(condition: .onQueue(Self.queue))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        let mode: UInt32 = switch flash {
+        case .auto: 0
+        case .on: 1
+        case .off: 2
+        }
+        return formatter.string(from: date).withCString { timestamp in
+            var photo = overshoot_photo(orientation: UInt32(orientation), timestamp: timestamp, flash_mode: mode)
+            var bytes: UnsafePointer<UInt8>?
+            let count = overshoot_still_encode(pipeline, &photo, &bytes)
+            guard count > 0, let bytes else { return nil }
+            return Data(bytes: bytes, count: Int(count))
+        }
     }
 }

@@ -21,8 +21,9 @@ struct StatusBar: View {
                 .statusKey()
             }
             .accessibilityLabel("Camera: \(model.camera.name). Tap to switch.")
-            Button { model.flash = model.flash.next } label: { FlashIcon(mode: model.flash).statusKey() }
-                .accessibilityLabel("Flash \(model.flash.rawValue)")
+            Button { model.flash = model.flash.next } label: { FlashIcon(mode: model.camera.hasFlash ? model.flash : .off).statusKey() }
+                .disabled(!model.camera.hasFlash)
+                .accessibilityLabel(model.camera.hasFlash ? "Flash \(model.flash.rawValue)" : "No flash")
             if model.camera.hasDateStamp, model.dateStamp != .off {
                 Text("DATE")
                     .font(Theme.font(11))

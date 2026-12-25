@@ -1,0 +1,260 @@
+//! The look of one picture as plain numbers, resolved once from the camera, the exposure and the
+//! picture's size. The CPU passes in `pipeline.zig` and the viewfinder's GPU passes in
+//! `app/Overshoot/Viewfinder.msl` read the same struct, so every field takes four bytes.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const profiles = @import("profiles.zig");
+const exposure = @import("exposure.zig");
+const Profile = profiles.Profile;
+
+pub const Size = struct { width: u32, height: u32 };
+
+/// Which source pixels make an output pixel.
+pub const Geometry = extern struct {
+    source_width: u32,
+    source_height: u32,
+    output_width: u32,
+    output_height: u32,
+    /// Samples per axis of an output pixel.
+    supersample: u32,
+    /// The output's half-diagonal in half-diagonals of the source.
+    crop: f32,
+    distortion_k1: f32,
+    chromatic_aberration: f32,
+};
+
+pub const Look = extern struct {
+    geometry: Geometry,
+    blur_sigma_px_center: f32,
+    /// A second blur that fades in toward the corners.
+    blur_sigma_px_corner_added: f32,
+    gain: f32,
+    flare_add: [3]f32,
+    bloom_threshold: f32,
+    bloom_strength: f32,
+    bloom_sigma_px: f32,
+    vignette_r2: [3]f32,
+    vignette_r4: [3]f32,
+    smear: [3]f32,
+    white_balance: [3]f32,
+    /// Shift in degrees, saturation and value at red, yellow, green, cyan, blue and magenta.
+    hue_map: [6][3]f32,
+    saturation: f32,
+    tone_black_clip: f32,
+    tone_contrast: f32,
+    tone_mid: f32,
+    tone_black_lift: f32,
+    nr_luma_threshold: f32,
+    nr_chroma_sigma_px: f32,
+    sharpen_amount: f32,
+    sharpen_sigma_px: f32,
+    noise_luma: f32,
+    noise_luma_cell_px: f32,
+    noise_chroma: f32,
+    noise_chroma_cell_px: f32,
+    seed: u32,
+};
+
+comptime {
+    assert(@sizeOf(Geometry) == 8 * 4);
+    assert(@sizeOf(Look) == 61 * 4);
+}
+
+/// What the meter saw through the lens.
+pub const Metered = struct {
+    /// Centre-weighted and clipped at white.
+    luminance: f32,
+    means: [3]f32,
+};
+
+/// Charge leaking down the columns takes the colour that manuals describe: purplish red.
+const smear_tint = [3]f32{ 1, 0.35, 0.7 };
+
+/// The size of the colour noise blotches that every measured camera has.
+const noise_chroma_cell_px: f32 = 4;
+
+/// The largest picture of the camera's shape in a box, turned as the box is.
+pub fn fitted_size(profile: *const Profile, width_max: u32, height_max: u32) Size {
+    assert(width_max > 0);
+    assert(height_max > 0);
+    const turned = height_max > width_max;
+    const long = @max(width_max, height_max);
+    const short_max = @min(width_max, height_max);
+    const short = @min(short_max, (long * profile.native_height + profile.native_width / 2) /
+        profile.native_width);
+    assert(short > 0);
+    return if (turned) .{ .width = short, .height = long } else .{ .width = long, .height = short };
+}
+
+pub fn geometry(
+    profile: *const Profile,
+    zoom: f32,
+    focal_length_35mm_capture: f32,
+    source: Size,
+    output: Size,
+) Geometry {
+    assert(focal_length_35mm_capture > 0);
+    assert(zoom >= 0 and zoom <= 1);
+    const position = exposure.zoom_position(profile, zoom);
+    // A digital zoom shows the middle of the lens, where its faults are small.
+    const k1 = lerp(profile.distortion_k1_wide, profile.distortion_k1_tele, zoom) /
+        (position.digital * position.digital);
+    const aberration = lerp(
+        profile.chromatic_aberration_wide,
+        profile.chromatic_aberration_tele,
+        zoom,
+    );
+    const source_diagonal = diagonal(source);
+    const output_diagonal = diagonal(output);
+    const focal_length_35mm = position.focal_length_mm * profile.lens.crop_factor;
+    const crop_wanted = focal_length_35mm_capture / (focal_length_35mm * position.digital);
+    // Keep the distorted edges inside the source.
+    const reach = (1 + @max(k1, 0)) * (1 + aberration) * source_diagonal / output_diagonal;
+    const crop = @min(
+        crop_wanted,
+        @as(f32, @floatFromInt(source.width)) / @as(f32, @floatFromInt(output.width)) / reach,
+        @as(f32, @floatFromInt(source.height)) / @as(f32, @floatFromInt(output.height)) / reach,
+    );
+    assert(crop > 0);
+    assert(crop <= 1);
+    return .{
+        .source_width = source.width,
+        .source_height = source.height,
+        .output_width = output.width,
+        .output_height = output.height,
+        .supersample = 1,
+        .crop = crop,
+        .distortion_k1 = k1,
+        .chromatic_aberration = aberration,
+    };
+}
+
+pub fn diagonal(size: Size) f32 {
+    assert(size.width > 0);
+    assert(size.height > 0);
+    return std.math.hypot(
+        @as(f32, @floatFromInt(size.width)),
+        @as(f32, @floatFromInt(size.height)),
+    );
+}
+
+pub const Options = struct {
+    zoom: f32,
+    temperature_k: f32,
+    seed: u32,
+    /// Smear forms while the sensor is read out without a shutter: in the viewfinder and in
+    /// movies, never in photos.
+    smear: bool,
+};
+
+pub fn resolve(
+    profile: *const Profile,
+    virtual: *const exposure.Virtual,
+    metered: *const Metered,
+    shape: *const Geometry,
+    options: *const Options,
+) Look {
+    assert(virtual.gain > 0);
+    assert(virtual.iso > 0);
+    const zoom = options.zoom;
+    const digital = virtual.digital_zoom;
+    const long: f32 = @floatFromInt(@max(shape.output_width, shape.output_height));
+    const scale = long / @as(f32, @floatFromInt(profile.native_width));
+    const center = profile.blur_sigma_px_center;
+    const corner = profile.blur_sigma_px_corner;
+    const iso_ratio = virtual.iso / 100;
+    const flare = profile.flare * virtual.gain;
+    const smear: f32 = if (options.smear) profile.smear_strength else 0;
+    const luma_noise = noise_at(profile.noise_luma, profile.noise_grain_px * digital * scale);
+    const chroma_noise = noise_at(profile.noise_chroma, noise_chroma_cell_px * digital * scale);
+    const r2 = lerp3(profile.vignette_r2_wide, profile.vignette_r2_tele, zoom);
+    const r4 = lerp3(profile.vignette_r4_wide, profile.vignette_r4_tele, zoom);
+    return .{
+        .geometry = shape.*,
+        .blur_sigma_px_center = (center + profile.blur_sigma_px_tele_add * zoom) * digital * scale,
+        .blur_sigma_px_corner_added = @sqrt(corner * corner - center * center) * scale,
+        .gain = virtual.gain,
+        .flare_add = scale3(metered.means, flare),
+        .bloom_threshold = profile.bloom_threshold,
+        .bloom_strength = profile.bloom_strength,
+        .bloom_sigma_px = profile.bloom_sigma_px * scale,
+        .vignette_r2 = scale3(r2, 1 / (digital * digital)),
+        .vignette_r4 = scale3(r4, 1 / (digital * digital * digital * digital)),
+        .smear = scale3(smear_tint, smear),
+        .white_balance = exposure.white_balance_gains(profile, options.temperature_k),
+        .hue_map = hue_rows(&profile.hue_map),
+        .saturation = profile.saturation,
+        .tone_black_clip = profile.tone_black_clip,
+        .tone_contrast = profile.tone_contrast,
+        .tone_mid = profile.tone_mid,
+        .tone_black_lift = profile.tone_black_lift,
+        .nr_luma_threshold = profile.nr_luma_threshold * @sqrt(iso_ratio),
+        .nr_chroma_sigma_px = @min(profile.nr_chroma_sigma_px * scale * @sqrt(iso_ratio), 10),
+        .sharpen_amount = profile.sharpen_amount,
+        .sharpen_sigma_px = profile.sharpen_sigma_px * scale,
+        .noise_luma = luma_noise.amount * std.math.pow(f32, iso_ratio, profile.noise_iso_exponent),
+        .noise_luma_cell_px = luma_noise.cell_px,
+        .noise_chroma = chroma_noise.amount *
+            std.math.pow(f32, iso_ratio, profile.noise_iso_exponent / 2),
+        .noise_chroma_cell_px = chroma_noise.cell_px,
+        .seed = options.seed,
+    };
+}
+
+const Noise = struct { amount: f32, cell_px: f32 };
+
+/// Noise of a strength in 8-bit levels whose cells are `cell_px` wide in the output: cells smaller
+/// than a pixel average out.
+fn noise_at(levels: f32, cell_px: f32) Noise {
+    assert(levels >= 0);
+    assert(cell_px > 0);
+    return .{ .amount = levels / 255 * @min(1, cell_px), .cell_px = @max(1, cell_px) };
+}
+
+fn hue_rows(map: *const profiles.HueMap) [6][3]f32 {
+    var rows: [6][3]f32 = undefined;
+    for (&rows, map) |*row, adjust| {
+        assert(adjust.saturation > 0);
+        assert(adjust.value > 0);
+        row.* = .{ adjust.shift_degrees, adjust.saturation, adjust.value };
+    }
+    return rows;
+}
+
+fn lerp(from: f32, to: f32, way: f32) f32 {
+    assert(way >= 0);
+    assert(way <= 1);
+    return from + (to - from) * way;
+}
+
+fn lerp3(from: [3]f32, to: [3]f32, way: f32) [3]f32 {
+    var out: [3]f32 = undefined;
+    for (&out, from, to) |*value, a, b| value.* = lerp(a, b, way);
+    return out;
+}
+
+fn scale3(values: [3]f32, factor: f32) [3]f32 {
+    assert(std.math.isFinite(factor));
+    var out: [3]f32 = undefined;
+    for (&out, values) |*value, v| value.* = v * factor;
+    return out;
+}
+
+fn srgb_oetf(x: f32) f32 {
+    assert(x >= 0);
+    assert(x <= 1);
+    return if (x <= 0.0031308) 12.92 * x else 1.055 * std.math.pow(f32, x, 1.0 / 2.4) - 0.055;
+}
+
+/// Linear light to display value: a black clip, sRGB encoding, an S-curve, a mid-tone lift, and a
+/// black lift.
+pub fn tone(look: *const Look, x: f32) f32 {
+    assert(@abs(look.tone_contrast) < 1);
+    assert(@abs(look.tone_mid) < 1);
+    const clip = look.tone_black_clip;
+    var v = srgb_oetf(@min(@max(x - clip, 0) / (1 - clip), 1));
+    v += look.tone_contrast * v * (1 - v) * (2 * v - 1);
+    v += look.tone_mid * v * (1 - v);
+    return look.tone_black_lift + (1 - look.tone_black_lift) * v;
+}

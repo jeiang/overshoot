@@ -16,14 +16,15 @@ enum StillError: String, Error {
 /// `StillPipeline.queue`.
 enum StillRenderer {
     private static let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-    private static let context = CIContext(options: [.workingColorSpace: linear])
+    /// Caching intermediates would hold on to 200 MB of a photo that is rendered once.
+    private static let context = CIContext(options: [.workingColorSpace: linear, .cacheIntermediates: false])
 
-    /// A finished photo that is not saved yet.
+    /// A finished photo that is not saved yet. Its pixels are still in the pipeline.
     struct Still {
-        let image: CGImage
+        let pipeline: StillPipeline
         /// Upright, and no larger than the viewfinder needs.
         let display: UIImage
-        let properties: [CFString: Any]
+        let orientation: Int
         let dump: String?
     }
 
@@ -46,38 +47,37 @@ enum StillRenderer {
         let start = Date()
         let result = pipeline.process(width: width, height: height, frame: &frame)
         Logger.capture.info("still processing took \(Date().timeIntervalSince(start), format: .fixed(precision: 3)) s")
-        let outputWidth = Int(result.output_width)
-        let outputHeight = Int(result.output_height)
-        guard let bitmap = RGBAImage.context(width: outputWidth, height: outputHeight), let data = bitmap.data else {
+        // The stamp goes straight into the pipeline's pixels, which the encoder then reads.
+        guard let bitmap = RGBAImage.context(result.output_rgba, width: Int(result.output_width), height: Int(result.output_height)) else {
             throw StillError.memory
         }
-        data.copyMemory(from: result.output_rgba, byteCount: outputWidth * outputHeight * 4)
         if settings.camera.hasDateStamp, settings.dateStamp != .off {
             DateStamp.draw(in: bitmap, date: date, includeTime: settings.dateStamp == .dateTime, orientation: orientation)
         }
-        guard let cgImage = bitmap.makeImage() else { throw StillError.memory }
-        let properties = PhotoMetadata.properties(
-            camera: settings.camera,
-            result: result,
-            orientation: orientation,
-            date: date,
-            flashMode: settings.flash,
-            flashFired: photo.resolvedSettings.isFlashEnabled
-        )
-        let upright = UIImage(cgImage: cgImage, scale: 1, orientation: uiOrientation(exif: orientation))
-        let scale = 1600 / max(upright.size.width, upright.size.height)
-        let size = CGSize(width: upright.size.width * scale, height: upright.size.height * scale)
-        return Still(image: cgImage, display: upright.preparingThumbnail(of: size) ?? upright, properties: properties, dump: dump)
+        guard let display = display(of: bitmap, orientation: orientation) else { throw StillError.memory }
+        return Still(pipeline: pipeline, display: display, orientation: orientation, dump: dump)
     }
 
     static func save(_ still: Still, settings: CaptureSettings, date: Date) throws {
-        guard let jpeg = encodeJPEG(still.image, quality: CGFloat(settings.camera.info.jpeg_quality), properties: still.properties) else {
+        guard let jpeg = still.pipeline.encode(orientation: still.orientation, date: date, flash: settings.flash) else {
             throw StillError.encoding
         }
         CaptureDump.writeOutput(name: still.dump, jpeg: jpeg)
         var photos = [jpeg]
         if settings.facebookCopy, let copy = facebookCopy(of: jpeg) { photos.append(copy) }
         try PhotoLibrary.save(photos, date: date)
+    }
+
+    /// A copy that outlives the pipeline's pixels.
+    private static func display(of bitmap: CGContext, orientation: Int) -> UIImage? {
+        guard let full = bitmap.makeImage() else { return nil }
+        let scale = 1600 / CGFloat(max(full.width, full.height))
+        let width = Int(CGFloat(full.width) * scale)
+        let height = Int(CGFloat(full.height) * scale)
+        guard let small = RGBAImage.context(nil, width: width, height: height) else { return nil }
+        small.interpolationQuality = .high
+        small.draw(full, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return small.makeImage().map { UIImage(cgImage: $0, scale: 1, orientation: uiOrientation(exif: orientation)) }
     }
 
     /// Fills the staging buffer. iOS rejects GPU work from the background, so a GPU render counts only
@@ -96,8 +96,8 @@ enum StillRenderer {
         try render(with: CIContext(options: [.workingColorSpace: linear, .useSoftwareRenderer: true]))
     }
 
-    /// Linear-light image in sensor orientation at most 4032x3024 and exactly 4:3, with the
-    /// scene's white-balance temperature when known (0 otherwise).
+    /// Linear-light image in sensor orientation at most 4032x3024, with the scene's white-balance
+    /// temperature when known (0 otherwise).
     private static func decode(_ photo: AVCapturePhoto) -> (CIImage, Float)? {
         guard let data = photo.fileDataRepresentation() else { return nil }
         var image: CIImage
@@ -108,6 +108,11 @@ enum StillRenderer {
             filter.localToneMapAmount = 0
             filter.extendedDynamicRangeAmount = 0
             filter.isGamutMappingEnabled = false
+            // The emulated camera does its own sharpening.
+            filter.sharpnessAmount = 0
+            filter.detailAmount = 0
+            filter.contrastAmount = 0
+            filter.moireReductionAmount = 0
             filter.orientation = .up
             temperature = filter.neutralTemperature
             guard let output = filter.outputImage else { return nil }
@@ -116,7 +121,6 @@ enum StillRenderer {
             guard let decoded = CIImage(data: data) else { return nil }
             image = decoded
         }
-        image = cropToFourThree(image)
         let scale = min(1, CGFloat(StillPipeline.stagingWidthMax) / image.extent.width,
                         CGFloat(StillPipeline.stagingHeightMax) / image.extent.height)
         if scale < 1 {
@@ -131,22 +135,6 @@ enum StillRenderer {
         image = image.transformed(by: CGAffineTransform(translationX: -integral.minX, y: -integral.minY))
             .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
         return (image, temperature)
-    }
-
-    /// The core requires the source and output aspect ratios to match; the cameras are 4:3.
-    private static func cropToFourThree(_ image: CIImage) -> CIImage {
-        let extent = image.extent
-        let landscape = extent.width >= extent.height
-        let ratio: CGFloat = landscape ? 4.0 / 3.0 : 3.0 / 4.0
-        var crop = extent
-        if extent.width / extent.height > ratio {
-            crop.size.width = (extent.height * ratio).rounded(.down)
-            crop.origin.x += ((extent.width - crop.width) / 2).rounded(.down)
-        } else {
-            crop.size.height = (extent.width / ratio).rounded(.down)
-            crop.origin.y += ((extent.height - crop.height) / 2).rounded(.down)
-        }
-        return image.cropped(to: crop)
     }
 
     private static func makeFrame(
@@ -172,18 +160,6 @@ enum StillRenderer {
         )
     }
 
-    private static func encodeJPEG(_ image: CGImage, quality: CGFloat, properties: [CFString: Any]) -> Data? {
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
-            return nil
-        }
-        var options = properties
-        options[kCGImageDestinationLossyCompressionQuality] = quality
-        CGImageDestinationAddImage(destination, image, options as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return data as Data
-    }
-
     /// Reproduces 2010 Facebook resizing: at most 720 px on the long side, quality 0.85, no
     /// metadata.
     private static func facebookCopy(of jpeg: Data) -> Data? {
@@ -194,7 +170,10 @@ enum StillRenderer {
             kCGImageSourceCreateThumbnailWithTransform: true,
         ]
         guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return encodeJPEG(thumbnail, quality: 0.85, properties: [:])
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, thumbnail, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 
     private static func uiOrientation(exif: Int) -> UIImage.Orientation {

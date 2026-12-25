@@ -119,37 +119,34 @@ private struct ZoomBar: View {
     @State private var lastDelta: Float = 0
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.25)) { timeline in
-            let visible = timeline.date < model.zoomBarVisibleUntil
-            VStack(spacing: 6) {
-                Text("T")
-                ZStack(alignment: .bottom) {
-                    Capsule().fill(.black.opacity(0.45)).frame(width: 8)
-                    Capsule().stroke(.white.opacity(0.8), lineWidth: 1).frame(width: 8)
-                    Capsule().fill(Theme.highlight)
-                        .frame(width: 8, height: max(8, CGFloat(model.zoom) * height))
-                }
-                .frame(height: height)
-                Text("W")
-                Text(String(format: "%.1fx", powf(model.camera.zoomRatio, model.zoom)))
-                    .monospacedDigit()
+        let label = String(format: "%.1fx", model.camera.zoomRatio(at: model.zoom))
+        VStack(spacing: 6) {
+            Text("T")
+            ZStack(alignment: .bottom) {
+                Capsule().fill(.black.opacity(0.45)).frame(width: 8)
+                Capsule().stroke(.white.opacity(0.8), lineWidth: 1).frame(width: 8)
+                Capsule().fill(Theme.highlight)
+                    .frame(width: 8, height: max(8, CGFloat(model.zoom) * height))
             }
-            .font(Theme.font(12))
-            .foregroundStyle(.white)
-            .shadow(color: .black, radius: 0, x: 1, y: 1)
-            .opacity(visible ? 1 : 0.35)
-            .animation(.easeOut(duration: 0.2), value: visible)
-            .padding(.horizontal, 12)
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(drag)
-            .accessibilityElement()
-            .accessibilityLabel("Zoom")
-            .accessibilityValue(String(format: "%.1f times", powf(model.camera.zoomRatio, model.zoom)))
-            .accessibilityAdjustableAction { direction in
-                let step: Float = direction == .increment ? 0.1 : -0.1
-                model.zoom = min(1, max(0, model.zoom + step))
-            }
+            .frame(height: height)
+            Text("W")
+            Text(label).monospacedDigit()
+        }
+        .font(Theme.font(12))
+        .foregroundStyle(.white)
+        .shadow(color: .black, radius: 0, x: 1, y: 1)
+        .opacity(model.zoomBarLit ? 1 : 0.35)
+        .animation(.easeOut(duration: 0.2), value: model.zoomBarLit)
+        .padding(.horizontal, 12)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .gesture(drag)
+        .accessibilityElement()
+        .accessibilityLabel("Zoom")
+        .accessibilityValue(label)
+        .accessibilityAdjustableAction { direction in
+            let step: Float = direction == .increment ? 0.1 : -0.1
+            model.zoom = min(1, max(0, model.zoom + step))
         }
     }
 
