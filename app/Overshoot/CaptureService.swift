@@ -25,9 +25,9 @@ final class CaptureService: NSObject, @unchecked Sendable {
     private var wanted = false
     private var frameCounter: UInt32 = 0
     private var hasDrawn = false
-    /// The emulated camera's auto-flash decision for the latest preview frame. Auto flash follows
-    /// it instead of the iPhone's own decision, which rarely fires in rooms a compact would light.
-    private let flashNeeded = OSAllocatedUnfairLock(initialState: false)
+    /// How the emulated camera would expose the latest preview frame. Auto flash follows it instead
+    /// of the iPhone's own decision, which rarely fires in rooms a compact would light.
+    private let exposure = OSAllocatedUnfairLock(initialState: overshoot_exposure())
     /// Photos the camera has not delivered yet, by the unique ID of their settings.
     private var shots: [Int64: Shot] = [:]
 
@@ -149,7 +149,11 @@ final class CaptureService: NSObject, @unchecked Sendable {
         let capped = supported.first { $0.width == 4032 && $0.height == 3024 }
         if let dimensions = capped ?? largest { photoOutput.maxPhotoDimensions = dimensions }
         // Allocates the RAW buffers now instead of at the first photo.
-        photoOutput.setPreparedPhotoSettingsArray([makePhotoSettings()]) { _, _ in }
+        let current = AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+            exposureDuration: AVCaptureDevice.currentExposureDuration,
+            iso: AVCaptureDevice.currentISO
+        )
+        photoOutput.setPreparedPhotoSettingsArray([makePhotoSettings(), makePhotoSettings(exposure: current)]) { _, _ in }
     }
 
     private func observeSession() {
@@ -173,14 +177,34 @@ final class CaptureService: NSObject, @unchecked Sendable {
         }
     }
 
-    private func makePhotoSettings() -> AVCapturePhotoSettings {
+    private func makePhotoSettings(exposure: AVCaptureManualExposureBracketedStillImageSettings? = nil) -> AVCapturePhotoSettings {
         if let raw = photoOutput.availableRawPhotoPixelFormatTypes.first(where: AVCapturePhotoOutput.isBayerRAWPixelFormat) {
+            // A bracket of one sets a photo's exposure and leaves the viewfinder's alone. It also turns
+            // the lens stabilization off, so the photo has the shake of the hand.
+            if let exposure, photoOutput.maxBracketedCapturePhotoCount > 0 {
+                return AVCapturePhotoBracketSettings(rawPixelFormatType: raw, processedFormat: nil, bracketedSettings: [exposure])
+            }
             return AVCapturePhotoSettings(rawPixelFormatType: raw)
         }
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
         settings.photoQualityPrioritization = .speed
         settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
         return settings
+    }
+
+    /// The iPhone's exposure moved to the emulated camera's shutter time, as far as the sensitivity
+    /// reaches, so that what moves blurs as in that camera's photos. iOS throws an exception for a
+    /// value outside the format's range.
+    private func manualExposure(_ device: AVCaptureDevice, seconds: Double) -> AVCaptureManualExposureBracketedStillImageSettings? {
+        let format = device.activeFormat
+        let light = device.exposureDuration.seconds * Double(device.iso)
+        guard light.isFinite, light > 0, seconds > 0 else { return nil }
+        let reachable = min(max(seconds, light / Double(format.maxISO)), light / Double(format.minISO))
+        let duration = CMTime(seconds: reachable, preferredTimescale: 1_000_000_000)
+        return .manualExposureSettings(
+            exposureDuration: min(max(duration, format.minExposureDuration), format.maxExposureDuration),
+            iso: min(max(Float(light / reachable), format.minISO), format.maxISO)
+        )
     }
 
     /// Equivalents compare diagonals: a 4:3 frame with the 43.27 mm diagonal of 35 mm film is
@@ -201,14 +225,12 @@ final class CaptureService: NSObject, @unchecked Sendable {
                 return
             }
             let settings = self.settings
-            let photoSettings = makePhotoSettings()
-            let flash: AVCaptureDevice.FlashMode = switch settings.flash {
-            case _ where !settings.camera.hasFlash: .off
-            case .auto: flashNeeded.withLock { $0 } ? .on : .off
-            case .on: .on
-            case .off: .off
-            }
-            if photoOutput.supportedFlashModes.contains(flash) { photoSettings.flashMode = flash }
+            let exposure = self.exposure.withLock { $0 }
+            let wantsFlash = settings.flash == .on || (settings.flash == .auto && exposure.flash_needed != 0)
+            let fires = wantsFlash && settings.camera.hasFlash && photoOutput.supportedFlashModes.contains(.on)
+            // iOS exposes for the flash itself.
+            let photoSettings = makePhotoSettings(exposure: fires ? nil : manualExposure(device, seconds: Double(exposure.exposure_time_s)))
+            if fires { photoSettings.flashMode = .on }
             let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
             shots[photoSettings.uniqueID] = Shot(
                 settings: settings,
@@ -238,9 +260,9 @@ final class CaptureService: NSObject, @unchecked Sendable {
 extension CaptureService: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let device, let frame = CMSampleBufferGetImageBuffer(sampleBuffer),
-              let (look, exposure) = look(for: frame, from: device)
+              let (look, metered) = look(for: frame, from: device)
         else { return }
-        flashNeeded.withLock { $0 = exposure.flash_needed != 0 }
+        exposure.withLock { $0 = metered }
         guard !coveredLock.withLock({ $0 }) else { return }
         livePicture.draw(frame, look: look)
         if !hasDrawn {

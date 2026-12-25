@@ -204,14 +204,22 @@ fn assert_virtual_valid(virtual: *const Virtual) void {
     }
 }
 
-/// Length in output pixels of the hand-shake streak; below 1 px there is no shake pass.
-pub fn shake_length_px(profile: *const Profile, virtual: *const Virtual, output_width: u32) f32 {
+/// Length in output pixels of the hand-shake streak; below 1 px there is no shake pass. The capture
+/// has the shake of its own exposure time, so only the time that it lacks adds more.
+pub fn shake_length_px(
+    profile: *const Profile,
+    virtual: *const Virtual,
+    capture: *const Capture,
+    output_width: u32,
+) f32 {
     assert(output_width > 0);
     assert_virtual_valid(virtual);
     if (virtual.flash_fired) return 0;
     const width: f32 = @floatFromInt(output_width);
     const focal_length_mm = virtual.focal_length_35mm * virtual.digital_zoom;
-    const length = width * virtual.exposure_time_s * focal_length_mm / 1500 * profile.shake_gain;
+    const captured_s = if (capture.metadata_valid) capture.exposure_time_s else 0;
+    const missing_s = @max(0, virtual.exposure_time_s - captured_s);
+    const length = width * missing_s * focal_length_mm / 1500 * profile.shake_gain;
     assert(length >= 0);
     return length;
 }

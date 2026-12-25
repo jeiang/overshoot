@@ -204,7 +204,12 @@ pub const Pipeline = struct {
         };
         const size: Size = .{ .width = profile.native_width, .height = profile.native_height };
         const resolved = resolve_look(SourceF16, &decoder, frame, size, .still);
-        const shake_px = exposure.shake_length_px(profile, &resolved.virtual, size.width);
+        const shake_px = exposure.shake_length_px(
+            profile,
+            &resolved.virtual,
+            &frame.capture,
+            size.width,
+        );
         const result = process(SourceF16, pipeline, &decoder, &resolved, shake_px);
         pipeline.photo = .{ .camera = frame.camera, .result = result };
         return result;
