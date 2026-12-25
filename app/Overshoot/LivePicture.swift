@@ -47,7 +47,7 @@ final class LivePicture {
         commands.addCompletedHandler { _ in
             // The camera reuses the frame's memory once nothing holds it.
             withExtendedLifetime((frame, frameTexture, movieTexture)) {}
-            if let dump { CaptureDump.record(preview: dump) }
+            if let dump { CaptureDump.record(live: source, preview: dump) }
             drawn()
         }
         commands.present(drawable)
