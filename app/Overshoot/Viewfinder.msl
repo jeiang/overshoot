@@ -25,6 +25,7 @@ struct Look {
     float bloom_threshold;
     float bloom_strength;
     float bloom_sigma_px;
+    float fringe_strength;
     float vignette_r2[3];
     float vignette_r4[3];
     float smear[3];
@@ -46,7 +47,7 @@ struct Look {
     uint seed;
 };
 
-static_assert(sizeof(Look) == 61 * 4, "Look must match src/look.zig");
+static_assert(sizeof(Look) == 62 * 4, "Look must match src/look.zig");
 
 constant uint bloom_scale = 8;
 

@@ -178,6 +178,8 @@ pub const Profile = struct {
     bloom_strength: f32,
     bloom_threshold: f32,
     bloom_sigma_px: f32,
+    /// Purple light that a blown highlight throws a few pixels over its edge.
+    fringe_strength: f32 = 0,
     /// CCD smear: multiplies each column's mean overexposure in the viewfinder and in movies.
     smear_strength: f32 = 0,
     /// How much of a light's colour the automatic white balance removes.
@@ -256,6 +258,7 @@ pub const canon_a3400: Profile = .{
     .bloom_strength = 0.08,
     .bloom_threshold = 0.80,
     .bloom_sigma_px = 40,
+    .fringe_strength = 0.8,
     .smear_strength = 0.015,
     .awb_strength = 0.95,
     .hue_map = .{
@@ -401,6 +404,7 @@ pub const nikon_l11: Profile = .{
     .bloom_strength = 0.12,
     .bloom_threshold = 0.78,
     .bloom_sigma_px = 28,
+    .fringe_strength = 0.7,
     .smear_strength = 0.05,
     .awb_strength = 0.85,
     .hue_map = .{
@@ -467,6 +471,7 @@ pub const leica_m9: Profile = .{
     .bloom_strength = 0.04,
     .bloom_threshold = 0.85,
     .bloom_sigma_px = 24,
+    .fringe_strength = 0.7,
     .awb_strength = 0.84,
     .hue_map = .{
         .{ 0, 1.02, 1.08 },
@@ -611,6 +616,7 @@ pub const sony_ericsson_k800i: Profile = .{
     .bloom_strength = 0.15,
     .bloom_threshold = 0.75,
     .bloom_sigma_px = 24,
+    .fringe_strength = 0.7,
     .awb_strength = 0.75,
     .hue_map = .{
         .{ 3, 1.05, 1 },
@@ -756,6 +762,7 @@ pub const canon_ixus_70: Profile = .{
     .bloom_strength = 0.12,
     .bloom_threshold = 0.78,
     .bloom_sigma_px = 28,
+    .fringe_strength = 0.8,
     .smear_strength = 0.04,
     .awb_strength = 0.90,
     .hue_map = .{
@@ -835,6 +842,7 @@ pub const fujifilm_f30: Profile = .{
     .bloom_strength = 0.10,
     .bloom_threshold = 0.80,
     .bloom_sigma_px = 28,
+    .fringe_strength = 0.7,
     .smear_strength = 0.03,
     .awb_strength = 0.83,
     .hue_map = .{
@@ -979,6 +987,7 @@ pub const nikon_d40: Profile = .{
     .bloom_strength = 0.05,
     .bloom_threshold = 0.85,
     .bloom_sigma_px = 24,
+    .fringe_strength = 0.8,
     .awb_strength = 0.15,
     .hue_map = .{
         .{ 0, 1.03, 1.16 },
@@ -1044,6 +1053,7 @@ pub const iphone_3gs: Profile = .{
     .bloom_strength = 0.10,
     .bloom_threshold = 0.80,
     .bloom_sigma_px = 24,
+    .fringe_strength = 0.5,
     .awb_strength = 0.80,
     .white_tint = .{ 0.985, 1.022, 0.971 },
     .hue_map = .{

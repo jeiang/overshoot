@@ -34,6 +34,7 @@ pub const Look = extern struct {
     bloom_threshold: f32,
     bloom_strength: f32,
     bloom_sigma_px: f32,
+    fringe_strength: f32,
     vignette_r2: [3]f32,
     vignette_r4: [3]f32,
     smear: [3]f32,
@@ -58,7 +59,7 @@ pub const Look = extern struct {
 
 comptime {
     assert(@sizeOf(Geometry) == 8 * 4);
-    assert(@sizeOf(Look) == 61 * 4);
+    assert(@sizeOf(Look) == 62 * 4);
 }
 
 /// What the meter saw through the lens.
@@ -192,9 +193,9 @@ pub const Options = struct {
     zoom: f32,
     temperature_k: f32,
     seed: u32,
-    /// Smear forms while the sensor is read out without a shutter: in the viewfinder and in
-    /// movies, never in photos.
-    smear: bool,
+    /// Smear forms while the sensor is read out without a shutter, so photos have none. The
+    /// viewfinder and movies have no purple fringe: it is thinner than their pixels.
+    photo: bool,
 };
 
 pub fn resolve(
@@ -212,7 +213,7 @@ pub fn resolve(
     const scale = long / @as(f32, @floatFromInt(profile.native_width));
     const iso_ratio = virtual.iso / 100;
     const flare = profile.flare * virtual.gain;
-    const smear: f32 = if (options.smear) profile.smear_strength else 0;
+    const smear: f32 = if (options.photo) 0 else profile.smear_strength;
     const luma_noise = noise_at(profile.noise_luma, profile.noise_grain_px * digital * scale);
     const chroma_noise = noise_at(profile.noise_chroma, noise_chroma_cell_px * digital * scale);
     const r2 = lerp3(profile.vignette_r2, zoom);
@@ -228,6 +229,7 @@ pub fn resolve(
         .bloom_threshold = profile.bloom_threshold,
         .bloom_strength = profile.bloom_strength,
         .bloom_sigma_px = profile.bloom_sigma_px * scale,
+        .fringe_strength = if (options.photo) profile.fringe_strength else 0,
         .vignette_r2 = scale3(r2, 1 / (digital * digital)),
         .vignette_r4 = scale3(r4, 1 / (digital * digital * digital * digital)),
         .smear = scale3(smear_tint, smear),

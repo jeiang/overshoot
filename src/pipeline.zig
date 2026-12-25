@@ -34,7 +34,7 @@ pub const staging_height_max: u32 = 3024;
 pub const still_width_max: u32 = 4608;
 pub const still_height_max: u32 = 3456;
 const plane_count: u32 = 7;
-const bloom_plane_count: u32 = 4;
+const bloom_plane_count: u32 = 5;
 const tone_lut_size: u32 = 4096;
 /// Bloom planes are this many times smaller than the image, so one vector spans one bloom texel.
 const bloom_scale: u32 = 8;
@@ -298,7 +298,7 @@ fn resolve_look(
         .zoom = frame.zoom,
         .temperature_k = frame.temperature_k,
         .seed = frame.seed,
-        .smear = kind == .preview,
+        .photo = kind == .still,
     });
     return .{ .look = look, .virtual = virtual };
 }
@@ -944,6 +944,10 @@ fn run_bloom(pipeline: *Pipeline, look: *const Look, planes: PlaneSet) void {
     };
     run_stage(pipeline, &down);
     const scratch = pipeline.bloom_plane(3, width, height);
+    if (look.fringe_strength > 0) {
+        const fringe = pipeline.bloom_plane(4, width, height);
+        blur_plane(pipeline, bloom[1], fringe, scratch, width, height, 0.5, null);
+    }
     const sigma = look.bloom_sigma_px / bloom_scale;
     for (bloom) |b| blur_plane(pipeline, b, b, scratch, width, height, sigma, null);
 }
@@ -970,6 +974,8 @@ const MegaPass = struct {
     height: u32,
     look: *const Look,
     bloom: PlaneSet,
+    /// The green bloom, almost sharp. Only valid with a fringe.
+    fringe: []const f32,
     bloom_width: u32,
     bloom_height: u32,
     column_excess: ?[]const f32,
@@ -1004,11 +1010,13 @@ const MegaPass = struct {
             if (mega.height > mega.width) splat(columns[y]) else load(columns, x)
         else
             splat(0);
+        const fringe = mega.fringe_at(x, y);
         var out: [3]V = undefined;
         for (&out, 0..) |*channel, c| {
             const row = mega.source[c][@as(usize, y) * mega.width ..][0..mega.width];
             var v = load(row, x) * splat(look.gain) + splat(look.flare_add[c]);
-            v += splat(look.bloom_strength) * mega.bloom_at(c, x, y);
+            v += splat(look.bloom_strength) * mega.bloom_at(mega.bloom[c], x, y);
+            if (c != 1) v += fringe;
             v *= splat(1) - splat(look.vignette_r2[c]) * r2 - splat(look.vignette_r4[c]) * r4;
             v += splat(look.smear[c]) * excess;
             channel.* = @max(v, splat(0));
@@ -1016,9 +1024,22 @@ const MegaPass = struct {
         return out;
     }
 
-    /// Bilinear upsample of one bloom channel. The vector spans one bloom texel: its left half
+    /// The purple light at an edge: overexposure nearby that the pixel does not have itself, so a
+    /// bright sky stays clean.
+    fn fringe_at(mega: *const MegaPass, x: u32, y: u32) V {
+        const look = mega.look;
+        assert(look.fringe_strength >= 0);
+        if (look.fringe_strength == 0) return splat(0);
+        const green = mega.source[1][@as(usize, y) * mega.width ..][0..mega.width];
+        const clipped = @min(load(green, x) * splat(look.gain), splat(1));
+        const own = @max(clipped - splat(look.bloom_threshold), splat(0));
+        const near = mega.bloom_at(mega.fringe, x, y);
+        return splat(look.fringe_strength) * @max(near - own, splat(0));
+    }
+
+    /// Bilinear upsample of one bloom plane. The vector spans one bloom texel: its left half
     /// blends from the texel before, its right half toward the texel after.
-    fn bloom_at(mega: *const MegaPass, c: usize, x: u32, y: u32) V {
+    fn bloom_at(mega: *const MegaPass, plane: []const f32, x: u32, y: u32) V {
         assert(x % bloom_scale == 0);
         assert(mega.bloom_width == @divCeil(mega.width, bloom_scale));
         const centre = (@as(f32, @floatFromInt(y)) + 0.5) / bloom_scale - 0.5;
@@ -1032,7 +1053,7 @@ const MegaPass = struct {
             @select(f32, right, splat(-0.5), splat(0.5));
         var ends: [2]V = undefined;
         for (&ends, [2]u32{ y0, @min(y0 + 1, mega.bloom_height - 1) }) |*end, line| {
-            const row = mega.bloom[c][@as(usize, line) * mega.bloom_width ..][0..mega.bloom_width];
+            const row = plane[@as(usize, line) * mega.bloom_width ..][0..mega.bloom_width];
             const a = @select(f32, right, splat(row[column]), splat(row[before]));
             const b = @select(f32, right, splat(row[after]), splat(row[column]));
             end.* = a + (b - a) * tx;
@@ -1079,6 +1100,8 @@ fn run_mega(
     for (&pipeline.tone_lut, 0..) |*entry, index| {
         entry.* = look_module.tone(look, @as(f32, @floatFromInt(index)) / (tone_lut_size - 1));
     }
+    const bloom_width = @divCeil(look.geometry.output_width, bloom_scale);
+    const bloom_height = @divCeil(look.geometry.output_height, bloom_scale);
     const mega: MegaPass = .{
         .source = sets[0],
         .target = sets[1],
@@ -1086,8 +1109,9 @@ fn run_mega(
         .height = look.geometry.output_height,
         .look = look,
         .bloom = bloom_set(pipeline, look),
-        .bloom_width = @divCeil(look.geometry.output_width, bloom_scale),
-        .bloom_height = @divCeil(look.geometry.output_height, bloom_scale),
+        .fringe = pipeline.bloom_plane(4, bloom_width, bloom_height),
+        .bloom_width = bloom_width,
+        .bloom_height = bloom_height,
         .column_excess = column_excess,
         .tone_lut = &pipeline.tone_lut,
     };

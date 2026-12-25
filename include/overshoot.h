@@ -76,6 +76,7 @@ typedef struct {
     float bloom_threshold;
     float bloom_strength;
     float bloom_sigma_px;
+    float fringe_strength;
     float vignette_r2[3];
     float vignette_r4[3];
     float smear[3];
