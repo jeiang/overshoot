@@ -152,9 +152,21 @@ final class CaptureService: NSObject, @unchecked Sendable {
         session.commitConfiguration()
         self.device = device
         rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        useOneToneCurve(device)
         configurePhotoOutput(device)
         observeSession()
         return true
+    }
+
+    /// The emulated cameras gave the whole picture one tone curve; the iPhone gives each part its own.
+    /// Runs after commitConfiguration: a new format resets it.
+    private func useOneToneCurve(_ device: AVCaptureDevice) {
+        guard device.activeFormat.isGlobalToneMappingSupported, (try? device.lockForConfiguration()) != nil else {
+            Logger.capture.notice("the live picture keeps the iPhone's local tone mapping")
+            return
+        }
+        device.isGlobalToneMappingEnabled = true
+        device.unlockForConfiguration()
     }
 
     /// Runs after commitConfiguration: the preset picks the active format at commit, and the
