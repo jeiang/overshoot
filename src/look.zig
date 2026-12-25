@@ -55,11 +55,17 @@ pub const Look = extern struct {
     noise_chroma: f32,
     noise_chroma_cell_px: f32,
     seed: u32,
+    /// How far a movie's codec rounds each detail of an 8x8 block, for luma and for colour in
+    /// reading order. All 0 without block compression.
+    block_steps: [2][64]f32,
+    /// How many pixels share a colour sample.
+    block_colour_width: u32,
+    block_colour_height: u32,
 };
 
 comptime {
     assert(@sizeOf(Geometry) == 8 * 4);
-    assert(@sizeOf(Look) == 62 * 4);
+    assert(@sizeOf(Look) == 192 * 4);
 }
 
 /// What the meter saw through the lens.
@@ -112,6 +118,10 @@ const smear_tint = [3]f32{ 1, 0.35, 0.7 };
 /// The viewfinder and movies start from the iPhone's finished pictures, which have more colour than
 /// the light that photos start from. Measured on RAW files of six iPhones, which hold both.
 const finished_colour: f32 = 0.85;
+
+/// The share of a photo's sharpening that movies get. With each movie's own softness it gives the
+/// detail of real movies from six of the cameras.
+const movie_sharpening: f32 = 0.25;
 
 /// The size of the colour noise blotches that every measured camera has.
 const noise_chroma_cell_px: f32 = 4;
@@ -197,10 +207,10 @@ pub const Options = struct {
     zoom: f32,
     temperature_k: f32,
     seed: u32,
-    /// Smear forms while the sensor is read out without a shutter, so photos have none. The
-    /// viewfinder and movies have no purple fringe: it is thinner than their pixels.
-    photo: bool,
+    picture: Picture,
 };
+
+pub const Picture = enum { photo, viewfinder, movie };
 
 pub fn resolve(
     profile: *const Profile,
@@ -216,45 +226,84 @@ pub fn resolve(
     const long: f32 = @floatFromInt(@max(shape.output_width, shape.output_height));
     const scale = long / @as(f32, @floatFromInt(profile.native_width));
     const iso_ratio = virtual.iso / 100;
+    const is_photo = options.picture == .photo;
+    const movie = if (options.picture == .movie) &profile.movie.? else null;
+    // The viewfinder is a photo made small. A movie is small from the start: the camera cleans and
+    // sharpens the movie's own pixels.
+    const detail_scale = if (movie == null) scale else 1;
+    const blur = lerp(profile.blur_sigma_px_center, zoom) * digital * scale;
     const flare = profile.flare * virtual.gain;
-    const smear: f32 = if (options.photo) 0 else profile.smear_strength;
-    const luma_noise = noise_at(profile.noise_luma, profile.noise_grain_px * digital * scale);
-    const chroma_noise = noise_at(profile.noise_chroma, noise_chroma_cell_px * digital * scale);
+    // Smear forms while the sensor is read out without a shutter, so photos have none.
+    const smear: f32 = if (is_photo) 0 else profile.smear_strength;
+    const turned = shape.output_height > shape.output_width;
+    const blocks: Blocks = if (movie) |m| movie_blocks(m, turned) else .{};
+    const cell_scale = digital * detail_scale;
+    const luma_noise = noise_at(profile.noise_luma, profile.noise_grain_px * cell_scale);
+    const chroma_noise = noise_at(profile.noise_chroma, noise_chroma_cell_px * cell_scale);
     const r2 = lerp3(profile.vignette_r2, zoom);
     const r4 = lerp3(profile.vignette_r4, zoom);
     var white_balance = exposure.white_balance_gains(profile, options.temperature_k);
     for (&white_balance, profile.white_tint) |*gain, tint| gain.* *= tint;
     return .{
         .geometry = shape.*,
-        .blur_sigma_px_center = lerp(profile.blur_sigma_px_center, zoom) * digital * scale,
+        .blur_sigma_px_center = if (movie) |m| std.math.hypot(blur, m.blur_sigma_px) else blur,
         .blur_sigma_px_corner_added = profile.blur_sigma_px_corner * scale,
         .gain = virtual.gain,
         .flare_add = scale3(metered.means, flare),
         .bloom_threshold = profile.bloom_threshold,
         .bloom_strength = profile.bloom_strength,
         .bloom_sigma_px = profile.bloom_sigma_px * scale,
-        .fringe_strength = if (options.photo) profile.fringe_strength else 0,
+        // Thinner than the pixels of the viewfinder and of movies.
+        .fringe_strength = if (is_photo) profile.fringe_strength else 0,
         .vignette_r2 = scale3(r2, 1 / (digital * digital)),
         .vignette_r4 = scale3(r4, 1 / (digital * digital * digital * digital)),
         .smear = scale3(smear_tint, smear),
         .white_balance = white_balance,
         .hue_map = profile.hue_map,
-        .saturation = profile.saturation * if (options.photo) 1 else finished_colour,
+        .saturation = profile.saturation * if (is_photo) 1 else finished_colour,
         .tone_black_clip = profile.tone_black_clip,
         .tone_contrast = profile.tone_contrast,
         .tone_mid = profile.tone_mid,
         .tone_black_lift = profile.tone_black_lift,
         .nr_luma_threshold = profile.nr_luma_threshold * @sqrt(iso_ratio),
-        .nr_chroma_sigma_px = profile.nr_chroma_sigma_px * scale,
-        .sharpen_amount = profile.sharpen_amount * sharpening_left(profile, virtual.iso),
-        .sharpen_sigma_px = profile.sharpen_sigma_px * scale,
+        .nr_chroma_sigma_px = profile.nr_chroma_sigma_px * detail_scale,
+        .sharpen_amount = profile.sharpen_amount * sharpening_left(profile, virtual.iso) *
+            if (movie == null) 1 else movie_sharpening,
+        .sharpen_sigma_px = profile.sharpen_sigma_px * detail_scale,
         .noise_luma = luma_noise.amount * std.math.pow(f32, iso_ratio, profile.noise_iso_exponent),
         .noise_luma_cell_px = luma_noise.cell_px,
         .noise_chroma = chroma_noise.amount *
             std.math.pow(f32, iso_ratio, profile.noise_iso_exponent / 2),
         .noise_chroma_cell_px = chroma_noise.cell_px,
         .seed = options.seed,
+        .block_steps = blocks.steps,
+        .block_colour_width = blocks.colour_width,
+        .block_colour_height = blocks.colour_height,
     };
+}
+
+const Blocks = struct {
+    steps: [2][64]f32 = @splat(@splat(0)),
+    colour_width: u32 = 1,
+    colour_height: u32 = 1,
+};
+
+/// The rounding of the movie's codec, turned with the picture.
+fn movie_blocks(movie: *const profiles.Movie, turned: bool) Blocks {
+    const codec = movie.blocks orelse return .{};
+    var blocks: Blocks = .{
+        .colour_width = 2,
+        .colour_height = if (codec.subsampling == .quarter) 2 else 1,
+    };
+    if (turned) std.mem.swap(u32, &blocks.colour_width, &blocks.colour_height);
+    const tables = [2]*const [64]u8{ &codec.tables.luma, &codec.tables.chroma };
+    for (&blocks.steps, tables) |*steps, table| {
+        for (table, 0..) |step, index| {
+            assert(step > 0);
+            steps[if (turned) index % 8 * 8 + index / 8 else index] = @floatFromInt(step);
+        }
+    }
+    return blocks;
 }
 
 const Noise = struct { amount: f32, cell_px: f32 };

@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const profiles = @import("profiles.zig");
 const exposure = @import("exposure.zig");
 const exif = @import("exif.zig");
+const blocks = @import("blocks.zig");
 const filters = @import("filters.zig");
 const jpeg = @import("jpeg.zig");
 const look_module = @import("look.zig");
@@ -298,7 +299,7 @@ fn resolve_look(
         .zoom = frame.zoom,
         .temperature_k = frame.temperature_k,
         .seed = frame.seed,
-        .photo = kind == .still,
+        .picture = if (kind == .still) .photo else if (frame.movie) .movie else .viewfinder,
     });
     return .{ .look = look, .virtual = virtual };
 }
@@ -357,6 +358,16 @@ fn process(
     finish(pipeline, look, .{ r, f }, scratch);
     const output = std.mem.sliceAsBytes(f[1]);
     assert(output.len == @as(usize, width) * height * 4);
+    if (look.block_steps[0][0] > 0) {
+        assert(height % blocks.square_size == 0);
+        const block_pass: BlockPass = .{
+            .rgba = output,
+            .width = width,
+            .height = height / blocks.square_size,
+            .look = look,
+        };
+        run_stage(pipeline, &block_pass);
+    }
     return .{
         .virtual = resolved.virtual,
         .output_width = width,
@@ -1230,6 +1241,21 @@ const OutputPass = struct {
                 }));
             }
         }
+    }
+};
+
+/// The codec of a movie.
+const BlockPass = struct {
+    rgba: []u8,
+    width: u32,
+    /// Rows of squares, which the bands split.
+    height: u32,
+    look: *const Look,
+
+    fn run(pass: *const BlockPass, rows: Rows, band_index: u32) void {
+        assert(band_index < band_count);
+        assert(rows.end <= pass.height);
+        blocks.compress_rows(pass.rgba, pass.width, pass.look, rows.begin, rows.end);
     }
 };
 

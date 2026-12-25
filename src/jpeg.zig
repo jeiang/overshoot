@@ -6,7 +6,7 @@ const assert = std.debug.assert;
 
 const lanes = 8;
 const V = @Vector(lanes, f32);
-const Block = [lanes]V;
+pub const Block = [lanes]V;
 
 /// Quantization steps in reading order; the file stores them in zigzag order.
 pub const Tables = struct { luma: [64]u8, chroma: [64]u8 };
@@ -29,11 +29,19 @@ const chroma_standard = [64]u8{
     99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
 };
 
+/// The same step for every detail, as in H.263 and MPEG-4, and a fine one for the mean.
+pub fn flat_tables(step: u8) Tables {
+    assert(step >= 8);
+    var steps: [64]u8 = @splat(step);
+    steps[0] = 8;
+    return .{ .luma = steps, .chroma = steps };
+}
+
 /// The example tables of the JPEG standard, scaled as most cameras do. `.nearest` with
 /// `200 - 2 * quality` per cent is what the IJG library calls a quality above 50.
 pub fn scaled_tables(percent: f32, rounding: enum { nearest, down }) Tables {
     assert(percent > 0);
-    assert(percent <= 100);
+    assert(percent <= 200);
     const offset: f32 = if (rounding == .nearest) 0.5 else 0;
     var tables: Tables = undefined;
     for ([2]*[64]u8{ &tables.luma, &tables.chroma }, [2]*const [64]u8{
@@ -332,9 +340,11 @@ fn pair_sums(halves: [2]V) V {
     return @shuffle(f32, halves[0], halves[1], even) + @shuffle(f32, halves[0], halves[1], odd);
 }
 
+const Matrix = [lanes][lanes]f32;
+
 /// The orthonormal DCT-II matrix, one basis function per row.
-const dct_matrix: [lanes][lanes]f32 = matrix: {
-    var matrix: [lanes][lanes]f32 = undefined;
+pub const dct_matrix: Matrix = matrix: {
+    var matrix: Matrix = undefined;
     for (&matrix, 0..) |*row, k| {
         for (row, 0..) |*value, n| {
             const half_waves: f32 = @floatFromInt((2 * n + 1) * k);
@@ -345,10 +355,19 @@ const dct_matrix: [lanes][lanes]f32 = matrix: {
     break :matrix matrix;
 };
 
-/// Transforms the columns and transposes, so that two calls make the two-dimensional DCT.
-fn dct_transpose(block: *const Block) Block {
-    var columns: [lanes][lanes]f32 = undefined;
-    for (&columns, dct_matrix) |*out, basis| {
+/// Undoes `dct_matrix`.
+pub const dct_inverse_matrix: Matrix = matrix: {
+    var matrix: Matrix = undefined;
+    for (&matrix, 0..) |*row, n| {
+        for (row, dct_matrix) |*value, basis| value.* = basis[n];
+    }
+    break :matrix matrix;
+};
+
+/// Transforms the columns and transposes, so that two calls make a two-dimensional transform.
+pub fn transform_transpose(block: *const Block, matrix: *const Matrix) Block {
+    var columns: Matrix = undefined;
+    for (&columns, matrix) |*out, basis| {
         var sum = splat(0);
         for (block, basis) |row, factor| sum += row * splat(factor);
         out.* = sum;
@@ -382,7 +401,10 @@ fn write_block(
     codes: *const Codes,
     previous: *i32,
 ) void {
-    const spectrum = dct_transpose(&dct_transpose(block));
+    const spectrum = transform_transpose(
+        &transform_transpose(block, &dct_matrix),
+        &dct_matrix,
+    );
     var levels: [64]i32 = undefined;
     for (spectrum, steps, 0..) |row, step, line| {
         levels[line * lanes ..][0..lanes].* = @as(

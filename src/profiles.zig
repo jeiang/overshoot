@@ -127,6 +127,10 @@ pub const Movie = struct {
     height: u32 = 480,
     frames_per_second: u32 = 30,
     sound_rate_hz: u32,
+    /// How much softer than a photo of the same size: the sensor joins or skips rows.
+    blur_sigma_px: f32 = 0.5,
+    /// What the codec does to 8x8 blocks. Null for H.264 and where it is too fine to see.
+    blocks: ?Jpeg = null,
 };
 
 /// The date the camera prints into its photos.
@@ -294,6 +298,7 @@ pub const canon_a3400: Profile = .{
         .height = 720,
         .frames_per_second = 25,
         .sound_rate_hz = 12_000,
+        .blur_sigma_px = 1.5,
     },
     .stamp = .canon,
 };
@@ -372,7 +377,11 @@ pub const coolpix_washed_out: Profile = .{
     .jpeg = coolpix_l11_jpeg,
     .exif = coolpix_l11_exif,
     .file_megabytes_average = 1.5,
-    .movie = .{ .sound_rate_hz = 8000 },
+    .movie = .{
+        .sound_rate_hz = 8000,
+        .blur_sigma_px = 0.7,
+        .blocks = .{ .tables = jpeg.scaled_tables(182, .down), .subsampling = .half_width },
+    },
 };
 
 /// The camera as it was: normal exposure, strong colour with muted yellows, and a lens that bends
@@ -431,7 +440,11 @@ pub const nikon_l11: Profile = .{
     .jpeg = coolpix_l11_jpeg,
     .exif = coolpix_l11_exif,
     .file_megabytes_average = 1.5,
-    .movie = .{ .sound_rate_hz = 8000 },
+    .movie = .{
+        .sound_rate_hz = 8000,
+        .blur_sigma_px = 0.7,
+        .blocks = .{ .tables = jpeg.scaled_tables(182, .down), .subsampling = .half_width },
+    },
     .stamp = .nikon,
 };
 
@@ -650,8 +663,10 @@ pub const sony_ericsson_k800i: Profile = .{
     .movie = .{
         .width = 176,
         .height = 144,
-        .frames_per_second = 15,
+        .frames_per_second = 10,
         .sound_rate_hz = 8000,
+        .blur_sigma_px = 0,
+        .blocks = .{ .tables = jpeg.flat_tables(22), .subsampling = .quarter },
     },
 };
 
@@ -720,7 +735,10 @@ pub const nokia_n95: Profile = .{
         .metering_mode = null,
     },
     .file_megabytes_average = 0.85,
-    .movie = .{ .sound_rate_hz = 48_000 },
+    .movie = .{
+        .sound_rate_hz = 48_000,
+        .blocks = .{ .tables = jpeg.flat_tables(10), .subsampling = .quarter },
+    },
 };
 
 /// The PowerShot SD1000 in America: slightly warm, contrasty and saturated.
@@ -871,7 +889,10 @@ pub const fujifilm_f30: Profile = .{
         .software = "Digital Camera FinePix F30     Ver1.02",
     },
     .file_megabytes_average = 1.6,
-    .movie = .{ .sound_rate_hz = 16_000 },
+    .movie = .{
+        .sound_rate_hz = 16_000,
+        .blocks = .{ .tables = jpeg.scaled_tables(70, .down), .subsampling = .half_width },
+    },
 };
 
 /// Bright, saturated and warm under light bulbs.
@@ -942,7 +963,10 @@ pub const sony_w80: Profile = .{
         .version = "0221",
     },
     .file_megabytes_average = 2.4,
-    .movie = .{ .sound_rate_hz = 32_000 },
+    .movie = .{
+        .sound_rate_hz = 32_000,
+        .blocks = .{ .tables = jpeg.flat_tables(12), .subsampling = .quarter },
+    },
 };
 
 /// The 6 MP reflex with its 18-55 mm kit lens. It keeps the full yellow of light bulbs.
@@ -1317,6 +1341,11 @@ comptime {
         // Bloom runs at 1/8 scale, where the blur radius is capped at 32 taps.
         assert(profile.bloom_sigma_px * 3 / 8 <= 32);
         assert(profile.sharpen_iso_max > profile.exposure_steps[0].iso);
+        if (profile.movie) |movie| {
+            // Codecs work in squares of 16 pixels.
+            assert(movie.width % 16 == 0);
+            assert(movie.height % 16 == 0);
+        }
         for (profile.vignette_r2, profile.vignette_r4) |r2, r4| {
             for (r2, r4) |r2_c, r4_c| {
                 assert(r2_c >= 0);

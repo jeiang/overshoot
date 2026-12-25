@@ -45,11 +45,16 @@ struct Look {
     float noise_chroma;
     float noise_chroma_cell_px;
     uint seed;
+    float block_steps[2][64];
+    uint block_colour_width;
+    uint block_colour_height;
 };
 
-static_assert(sizeof(Look) == 62 * 4, "Look must match src/look.zig");
+static_assert(sizeof(Look) == 192 * 4, "Look must match src/look.zig");
 
 constant uint bloom_scale = 8;
+constant uint square_size = 16;
+constant uint block_size = 8;
 
 static float3 vector(constant float (&values)[3]) { return float3(values[0], values[1], values[2]); }
 
@@ -307,6 +312,78 @@ kernel void finish(
     ycc.z += look.noise_chroma * strength
         * cell_noise(look.seed + 1, look.noise_chroma_cell_px, position, 1);
     const float3 rgb = float3(
+        ycc.x + 1.402 * ycc.z,
+        ycc.x - 0.344136 * ycc.y - 0.714136 * ycc.z,
+        ycc.x + 1.772 * ycc.y
+    );
+    target.write(float4(saturate(rgb), 1), position);
+}
+
+/// Turns the row or the column of 8 samples around a pixel into its coefficients, or back. A colour
+/// sample is the mean of `share` pixels.
+static float3 transform(
+    threadgroup const float3 (&from)[square_size * square_size],
+    uint2 pixel,
+    bool down,
+    uint share,
+    bool back
+) {
+    const uint stride = down ? square_size : 1;
+    const uint own = down ? pixel.y : pixel.x;
+    const uint line = down ? pixel.x : pixel.y * square_size;
+    const uint2 length = block_size * uint2(1, share);
+    const uint2 first = own / length * length;
+    const uint2 output = (own - first) / uint2(1, share);
+    float3 sum = 0;
+    for (uint input = 0; input < block_size; input++) {
+        const uint2 wave = back ? uint2(input) : output;
+        const uint2 sample = back ? output : uint2(input);
+        const float2 weight = cos(float2((2 * sample + 1) * wave) * M_PI_F / 16)
+            * select(float2(0.5), float2(sqrt(0.125)), wave == 0);
+        float2 colour = 0;
+        for (uint index = 0; index < share; index++) {
+            colour += from[line + (first.y + input * share + index) * stride].yz / share;
+        }
+        sum += float3(from[line + (first.x + input) * stride].x, colour) * weight.xyy;
+    }
+    return sum;
+}
+
+/// The block compression of old movies. A threadgroup is one square of the codec.
+[[max_total_threads_per_threadgroup(square_size * square_size)]]
+kernel void compress(
+    texture2d<float, access::read> picture [[texture(0)]],
+    texture2d<float, access::write> target [[texture(1)]],
+    constant Look &look [[buffer(0)]],
+    uint2 position [[thread_position_in_grid]],
+    uint2 pixel [[thread_position_in_threadgroup]],
+    uint index [[thread_index_in_threadgroup]]
+) {
+    threadgroup float3 a[square_size * square_size];
+    threadgroup float3 b[square_size * square_size];
+    const uint2 share = uint2(look.block_colour_width, look.block_colour_height);
+    float3 rgb = round(picture.read(position).rgb * 255);
+    a[index] = float3(
+        dot(rgb, float3(0.299, 0.587, 0.114)) - 128,
+        dot(rgb, float3(-0.168736, -0.331264, 0.5)),
+        dot(rgb, float3(0.5, -0.418688, -0.081312))
+    );
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    b[index] = transform(a, pixel, false, share.x, false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float3 spectrum = transform(b, pixel, true, share.y, false);
+    const uint2 luma = pixel % block_size;
+    const uint2 colour = pixel / share % block_size;
+    const float3 steps = float2(
+        look.block_steps[0][luma.y * block_size + luma.x],
+        look.block_steps[1][colour.y * block_size + colour.x]
+    ).xyy;
+    a[index] = round(spectrum / steps) * steps;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    b[index] = transform(a, pixel, true, share.y, true);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float3 ycc = (transform(b, pixel, false, share.x, true) + float3(128, 0, 0)) / 255;
+    rgb = float3(
         ycc.x + 1.402 * ycc.z,
         ycc.x - 0.344136 * ycc.y - 0.714136 * ycc.z,
         ycc.x + 1.772 * ycc.y

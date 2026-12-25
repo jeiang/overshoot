@@ -38,8 +38,9 @@ final class MovieRecorder {
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
             ],
             AVVideoCompressionPropertiesKey: [
-                // 4 Mbit/s for 640x480 at 30 frames per second, as phones of the time recorded.
-                AVVideoAverageBitRateKey: format.width * format.height * format.framesPerSecond * 4 / 9,
+                // 4 Mbit/s for 640x480 at 30 frames per second, as phones of the time recorded. With less
+                // than 1 Mbit/s H.264 smooths away the blocks of the smallest movies.
+                AVVideoAverageBitRateKey: max(1_000_000, format.width * format.height * format.framesPerSecond * 4 / 9),
                 AVVideoExpectedSourceFrameRateKey: format.framesPerSecond,
             ],
         ])

@@ -96,6 +96,9 @@ typedef struct {
     float noise_chroma;
     float noise_chroma_cell_px;
     uint32_t seed;
+    float block_steps[2][64];
+    uint32_t block_colour_width;
+    uint32_t block_colour_height;
 } overshoot_look;
 
 typedef struct {

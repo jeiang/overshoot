@@ -11,7 +11,7 @@ final class ViewfinderRenderer {
 
     private enum Pass: String, CaseIterable {
         case remap, blur, fadeToCorners = "fade_to_corners", measureExcess = "measure_excess"
-        case gatherBloom = "gather_bloom", develop, reduceNoise = "reduce_noise", finish
+        case gatherBloom = "gather_bloom", develop, reduceNoise = "reduce_noise", finish, compress
     }
 
     /// Working memory for one picture size.
@@ -51,8 +51,9 @@ final class ViewfinderRenderer {
             let state = self.passes[pass]!
             encoder.setComputePipelineState(state)
             encoder.setTextures(textures, range: 0..<textures.count)
-            let width = min(state.threadExecutionWidth, size.width)
-            let height = min(state.maxTotalThreadsPerThreadgroup / width, size.height)
+            // Compression works in the codec's squares.
+            let width = pass == .compress ? 16 : min(state.threadExecutionWidth, size.width)
+            let height = pass == .compress ? 16 : min(state.maxTotalThreadsPerThreadgroup / width, size.height)
             encoder.dispatchThreads(size, threadsPerThreadgroup: MTLSize(width: width, height: height, depth: 1))
         }
         let blur = { (source: MTLTexture, scratch: MTLTexture, target: MTLTexture, sigma: Float) in
@@ -89,7 +90,9 @@ final class ViewfinderRenderer {
         run(.reduceNoise, [a, softColour ? b : a, light], full)
         let sharpen = look.sharpen_sigma_px >= Self.sigmaMin
         if sharpen { blur(light, a, b, look.sharpen_sigma_px) }
-        for target in targets { run(.finish, [light, sharpen ? b : light, target], full) }
+        let blocks = look.block_steps.0.0 > 0
+        for target in blocks ? [a] : targets { run(.finish, [light, sharpen ? b : light, target], full) }
+        if blocks { for target in targets { run(.compress, [a, target], full) } }
         encoder.endEncoding()
     }
 
