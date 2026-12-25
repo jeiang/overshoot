@@ -4,13 +4,13 @@ Copied unchanged from https://github.com/tigerbeetle/tigerbeetle/blob/ba8d4b347c
 
 ## How overshoot applies TigerStyle
 
-- Scope (scoped): applies to Zig code: `src/`, `tools/`, `build.zig`. Swift under `app/` follows the Swift API Design Guidelines, because the guide is written for Zig and the Swift layer is mostly Apple-framework glue.
+- Scope (scoped): applies to Zig code: `src/`, `tools/`, `build.zig`. Swift under `app/` and `tools/compare/` follows the Swift API Design Guidelines, because the guide is written for Zig and the Swift layer is mostly Apple-framework glue.
 - Dependencies (adapted): zero Zig packages, std only. Apple system frameworks are used only at the edges: ImageIO, CoreGraphics and CoreFoundation through `extern` declarations in `tools/cli/`. The only non-Zig development tool is `xcodegen` in the flake devshell, because a hand-written `.pbxproj` cannot be reviewed.
-- Static allocation (narrowed): each `Pipeline` allocates every buffer in `init`, and `process_*` never allocates or fails. The preview pipeline is created at app start. The still pipeline (about 450 MB) is created at the first capture and destroyed when the app goes to the background or iOS runs low on memory, so an idle app does not hold the memory.
+- Static allocation (narrowed): each `Pipeline` allocates every buffer in `init`, and `process_*` never allocates or fails. The still pipeline (about 450 MB) is created for a photo and destroyed after 30 idle seconds, in the background or when iOS runs low on memory, so an idle app does not hold the memory. The preview pipeline is the reference for the GPU viewfinder; only `zig build compare` creates it.
 - Assertions (scoped): arguments that cross the C ABI from the Overshoot Swift app are programmer errors and are asserted. File contents, CLI arguments and device metadata are operating errors and are handled. The core ships in ReleaseSafe so assertions stay on in production.
 - Explicitly-sized types (adapted): `u32` for every dimension, count and index; `usize` only at slice indexing and allocator calls, through `@as`/`@intCast`, because Zig slices index with `usize`.
 - Function length (as written, enforced): `zig build lint` fails on any function longer than 70 lines; constant tables are declarations, not functions.
-- Scripts (as written): repo tooling is Zig (`tools/lint.zig`, `tools/cli/`); `xcodebuild` and `xcodegen` are invoked only from `build.zig` steps.
+- Scripts (as written): repo tooling is Zig (`tools/lint.zig`, `tools/cli/`), except `tools/compare/`, which is Swift because it runs the app's own Swift renderer; `xcodebuild`, `xcodegen` and `swiftc` are invoked only from `build.zig` steps.
 
 ## The Essence Of Style
 

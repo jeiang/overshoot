@@ -1,4 +1,5 @@
-# Lints, tests and builds an unsigned app for every pull request; nothing is signed or uploaded.
+# Lints, tests, compares the viewfinder's shader with the core and builds an unsigned app for every
+# pull request; nothing is signed or uploaded.
 name: Build
 
 on:
@@ -19,8 +20,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
 
-      - name: Lint and test
-        run: nix develop -c zig build lint test
+      - name: Lint, test and compare
+        run: nix develop -c zig build lint test compare
 
       - name: Build app (unsigned)
         run: nix develop -c zig build app -Dapp-sign=false
