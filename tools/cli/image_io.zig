@@ -69,7 +69,6 @@ extern "c" fn CGBitmapContextCreate(
     bitmap_info: u32,
 ) ?CGContextRef;
 extern "c" fn CGContextDrawImage(context: CGContextRef, rect: CGRect, image: CGImageRef) void;
-extern "c" fn CGBitmapContextCreateImage(context: CGContextRef) ?CGImageRef;
 extern "c" fn CGContextRelease(context: CGContextRef) void;
 extern "c" fn CGImageGetWidth(image: CGImageRef) usize;
 extern "c" fn CGImageGetHeight(image: CGImageRef) usize;
@@ -240,29 +239,6 @@ fn write_jpeg(path: [:0]const u8, image: CGImageRef, quality: f32) Error!void {
     defer CFRelease(properties);
     CGImageDestinationAddImage(destination, image, properties);
     if (!CGImageDestinationFinalize(destination)) return error.ImageUnwritable;
-}
-
-pub fn encode_jpeg_rgba8(
-    path: [:0]const u8,
-    rgba: []const u8,
-    width: u32,
-    height: u32,
-    quality: f32,
-) Error!void {
-    assert(rgba.len == @as(usize, width) * height * 4);
-    assert(width > 0 and height > 0);
-    const space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB) orelse return error.OutOfResources;
-    defer CGColorSpaceRelease(space);
-    // CoreGraphics only reads the buffer here; the API takes a mutable pointer.
-    const data: *anyopaque = @ptrCast(@constCast(rgba.ptr));
-    const row_bytes = @as(usize, width) * 4;
-    const info = kCGImageAlphaNoneSkipLast;
-    const context = CGBitmapContextCreate(data, width, height, 8, row_bytes, space, info) orelse
-        return error.OutOfResources;
-    defer CGContextRelease(context);
-    const image = CGBitmapContextCreateImage(context) orelse return error.OutOfResources;
-    defer CGImageRelease(image);
-    try write_jpeg(path, image, quality);
 }
 
 /// Reproduces 2010 Facebook resizing: at most 720 px on the long side, JPEG quality 0.85, no

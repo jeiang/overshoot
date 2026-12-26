@@ -22,7 +22,7 @@ struct CameraScreen: View {
                     // The picture runs under the home indicator to the bottom edge.
                     let height = geometry.size.height + geometry.safeAreaInsets.bottom
                     HStack(spacing: 0) {
-                        StatusBar(vertical: true)
+                        StatusBar(vertical: true, openMenu: openMenu)
                         Viewfinder(previewRotation: previewRotation)
                             .frame(width: height * 4 / 3, height: height)
                         SoftKeyBar(vertical: true, openGallery: openGallery, openMenu: openMenu)
@@ -30,7 +30,7 @@ struct CameraScreen: View {
                     .frame(height: height)
                 } else {
                     VStack(spacing: 0) {
-                        StatusBar(vertical: false).frame(height: 48)
+                        StatusBar(vertical: false, openMenu: openMenu).frame(height: 48)
                         Viewfinder(previewRotation: previewRotation)
                             .frame(width: geometry.size.width, height: geometry.size.width * 4 / 3)
                         SoftKeyBar(vertical: false, openGallery: openGallery, openMenu: openMenu)
@@ -61,6 +61,10 @@ struct CameraScreen: View {
         .fullScreenCover(isPresented: $galleryOpen) {
             GalleryScreen { galleryOpen = false }
                 .environment(model)
+        }
+        // iOS takes the video encoder away in the background, so the movie ends before.
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { model.stopMovie() }
         }
         .onChange(of: viewfinderVisible, initial: true) { _, visible in
             if visible { model.capture.start() } else { model.capture.stop() }

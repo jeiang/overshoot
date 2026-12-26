@@ -1,3 +1,4 @@
+import AVKit
 import CoreTransferable
 import ImageIO
 import Photos
@@ -82,7 +83,8 @@ struct GalleryScreen: View {
                     ForEach(assets, id: \.localIdentifier) { asset in
                         Button { viewing = asset.localIdentifier } label: { Thumbnail(asset: asset, side: side) }
                             .buttonStyle(.plain)
-                            .accessibilityLabel(asset.creationDate.map { DateStamp.text(date: $0, includeTime: true) } ?? "Photo")
+                            .accessibilityLabel(asset.mediaType == .video ? "Movie" : "Photo")
+                            .accessibilityValue(asset.creationDate.map { DateStamp.canon.text(date: $0, includeTime: true) } ?? "")
                     }
                 }
             }
@@ -114,6 +116,14 @@ private struct Thumbnail: View {
         }
         .frame(width: side, height: side)
         .clipped()
+        .overlay(alignment: .bottomTrailing) {
+            if asset.mediaType == .video {
+                Image(systemName: "video.fill")
+                    .font(.system(size: 12))
+                    .shadow(color: .black, radius: 0, x: 1, y: 1)
+                    .padding(5)
+            }
+        }
         .task(id: asset.localIdentifier) {
             let pixels = side * displayScale
             image = await PhotoLibrary.image(for: asset, size: CGSize(width: pixels, height: pixels), mode: .aspectFill)
@@ -121,7 +131,7 @@ private struct Thumbnail: View {
     }
 }
 
-/// Swipes through the album. The top bar shows the date and the camera from the photo's EXIF.
+/// Swipes through the album. The top bar shows the date and the camera that the file names.
 /// Pinch or double-tap zooms; swiping between photos pauses while a photo is zoomed.
 private struct PhotoViewer: View {
     @Binding var assets: [PHAsset]
@@ -145,8 +155,15 @@ private struct PhotoViewer: View {
             .background(BarBackground())
             TabView(selection: $current) {
                 ForEach(assets, id: \.localIdentifier) { asset in
-                    ZoomableImage(asset: asset, zoomed: asset.localIdentifier == current ? $zoomed : .constant(false))
-                        .tag(asset.localIdentifier)
+                    let isCurrent = asset.localIdentifier == current
+                    ZStack {
+                        if asset.mediaType == .video {
+                            MoviePlayer(asset: asset, isCurrent: isCurrent)
+                        } else {
+                            ZoomableImage(asset: asset, zoomed: isCurrent ? $zoomed : .constant(false))
+                        }
+                    }
+                    .tag(asset.localIdentifier)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
@@ -156,7 +173,7 @@ private struct PhotoViewer: View {
                 Button("Back", action: close).buttonStyle(SoftKeyStyle())
                 Spacer()
                 if let asset {
-                    ShareLink(item: SharedPhoto(asset: asset), preview: SharePreview(dateText)) {
+                    ShareLink(item: SharedAsset(asset: asset), preview: SharePreview(dateText)) {
                         Image(systemName: "square.and.arrow.up")
                     }
                     .buttonStyle(SoftKeyStyle())
@@ -186,12 +203,20 @@ private struct PhotoViewer: View {
 
     private var dateText: String {
         guard let date = asset?.creationDate else { return "" }
-        return DateStamp.text(date: date, includeTime: true)
+        return DateStamp.canon.text(date: date, includeTime: true)
     }
 
     private func loadCameraName() async {
         cameraName = ""
-        guard let asset, let data = await PhotoLibrary.data(for: asset), !Task.isCancelled else { return }
+        guard let asset else { return }
+        if asset.mediaType == .video {
+            let metadata = try? await PhotoLibrary.movie(for: asset, download: false)?.loadMetadata(for: .quickTimeMetadata)
+            let model = AVMetadataItem.metadataItems(from: metadata ?? [], filteredByIdentifier: .quickTimeMetadataModel).first
+            let name = try? await model?.load(.stringValue)
+            if !Task.isCancelled { cameraName = name ?? "" }
+            return
+        }
+        guard let data = await PhotoLibrary.data(for: asset, download: false), !Task.isCancelled else { return }
         if let source = CGImageSourceCreateWithData(data as CFData, nil),
            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
            let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
@@ -215,18 +240,58 @@ private struct PhotoViewer: View {
     }
 }
 
-/// The original JPEG, read only when the share sheet asks for it.
-private struct SharedPhoto: Transferable {
+/// The original file, read only when the share sheet asks for it.
+private struct SharedAsset: Transferable {
     let asset: PHAsset
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .jpeg) { photo in
-            guard let data = await PhotoLibrary.data(for: photo.asset) else { throw CocoaError(.fileReadUnknown) }
-            let name = "Overshoot-\(photo.asset.localIdentifier.prefix(8)).jpg"
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            guard let data = await PhotoLibrary.data(for: photo.asset, download: true) else { throw CocoaError(.fileReadUnknown) }
+            let url = photo.temporaryFile(extension: "jpg")
             try data.write(to: url)
             return SentTransferredFile(url)
         }
+        .exportingCondition { $0.asset.mediaType == .image }
+        FileRepresentation(exportedContentType: .quickTimeMovie) { movie in
+            let resources = PHAssetResource.assetResources(for: movie.asset)
+            guard let video = resources.first(where: { $0.type == .video }) else { throw CocoaError(.fileReadUnknown) }
+            let url = movie.temporaryFile(extension: "mov")
+            try? FileManager.default.removeItem(at: url)
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+            try await PHAssetResourceManager.default().writeData(for: video, toFile: url, options: options)
+            return SentTransferredFile(url)
+        }
+        .exportingCondition { $0.asset.mediaType == .video }
+    }
+
+    private func temporaryFile(extension name: String) -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("Overshoot-\(asset.localIdentifier.prefix(8)).\(name)")
+    }
+}
+
+/// A movie with the system's controls. Swiping on pauses it.
+private struct MoviePlayer: View {
+    let asset: PHAsset
+    let isCurrent: Bool
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        ZStack {
+            if let player {
+                VideoPlayer(player: player)
+            } else {
+                ProgressView().tint(Theme.orange)
+            }
+        }
+        .task {
+            guard let movie = await PhotoLibrary.movie(for: asset, download: true), !Task.isCancelled else { return }
+            player = AVPlayer(playerItem: AVPlayerItem(asset: movie))
+        }
+        .onChange(of: isCurrent) { _, current in
+            if !current { player?.pause() }
+        }
+        .onDisappear { player?.pause() }
     }
 }
 

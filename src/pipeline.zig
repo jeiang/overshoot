@@ -5,13 +5,18 @@
 //! Stages alternate between a result set R and a free set F, which are {P0,P1,P2} and
 //! {P3,P4,P5} in either order; P6 is scratch. A still pipeline aliases its RGBA `f16` staging
 //! buffer onto P3 onward (consumed by the remap into P0-P2), and every pipeline writes its RGBA8
-//! output into the bytes of F1 (consumed by noise reduction before the output stage).
+//! output into the bytes of F1 (consumed by noise reduction before the output stage). A photo's
+//! JPEG then goes into the bytes of R, which the output stage was the last to read.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const profiles = @import("profiles.zig");
 const exposure = @import("exposure.zig");
+const exif = @import("exif.zig");
+const blocks = @import("blocks.zig");
 const filters = @import("filters.zig");
+const jpeg = @import("jpeg.zig");
+const look_module = @import("look.zig");
 const workers_module = @import("workers.zig");
 const Workers = workers_module.Workers;
 const Rows = workers_module.Rows;
@@ -21,18 +26,21 @@ const V = filters.V;
 const U = filters.U;
 const splat = filters.splat;
 const Camera = profiles.Camera;
-const Profile = profiles.Profile;
-const HueMap = profiles.HueMap;
+const Geometry = look_module.Geometry;
+const Look = look_module.Look;
+const Size = look_module.Size;
 
 pub const staging_width_max: u32 = 4032;
 pub const staging_height_max: u32 = 3024;
 pub const still_width_max: u32 = 4608;
 pub const still_height_max: u32 = 3456;
 const plane_count: u32 = 7;
-const bloom_plane_count: u32 = 4;
+const bloom_plane_count: u32 = 5;
 const tone_lut_size: u32 = 4096;
 /// Bloom planes are this many times smaller than the image, so one vector spans one bloom texel.
 const bloom_scale: u32 = 8;
+/// The meter reads every eighth pixel of every eighth row.
+const meter_spacing: u32 = 8;
 
 comptime {
     assert(lanes == bloom_scale);
@@ -61,6 +69,8 @@ pub const Frame = struct {
     focal_length_35mm_capture: f32,
     temperature_k: f32,
     seed: u32,
+    /// A preview frame of a movie, in the size that the camera records.
+    movie: bool,
 };
 
 pub const SourceBgra8 = struct {
@@ -74,8 +84,16 @@ pub const Result = struct {
     virtual: exposure.Virtual,
     output_width: u32,
     output_height: u32,
-    /// Valid until the next `process_*` call.
-    output_rgba: []const u8,
+    /// Valid until the next `process_*` call. A photo's may be drawn on before it is encoded.
+    output_rgba: []u8,
+};
+
+pub const PhotoInfo = struct {
+    /// EXIF orientation.
+    orientation: u16,
+    /// "yyyy:MM:dd HH:mm:ss".
+    timestamp: *const [19]u8,
+    flash_mode: exif.FlashMode,
 };
 
 pub const Pipeline = struct {
@@ -86,11 +104,11 @@ pub const Pipeline = struct {
     bloom: []f32,
     bloom_capacity: usize,
     column_excess: []f32,
-    band_sums: [band_count][3]f64,
     tone_lut: [tone_lut_size]f32,
-    tone_lut_camera: ?Camera,
     workers: Workers,
     busy: bool,
+    /// The last photo and its camera, until the next one.
+    photo: ?struct { camera: Camera, result: Result },
 
     pub fn init(pipeline: *Pipeline, gpa: std.mem.Allocator, options: Options) !void {
         assert(options.output_width_max > 0);
@@ -107,7 +125,12 @@ pub const Pipeline = struct {
         errdefer gpa.free(slab);
         const bloom = try gpa.alloc(f32, bloom_plane_count * bloom_capacity);
         errdefer gpa.free(bloom);
-        const column_excess = try gpa.alloc(f32, band_count * options.output_width_max);
+        // Photos have no smear.
+        const column_count_max = if (options.kind == .preview)
+            @max(options.output_width_max, options.output_height_max)
+        else
+            0;
+        const column_excess = try gpa.alloc(f32, band_count * column_count_max);
         errdefer gpa.free(column_excess);
         pipeline.* = .{
             .gpa = gpa,
@@ -117,11 +140,10 @@ pub const Pipeline = struct {
             .bloom = bloom,
             .bloom_capacity = bloom_capacity,
             .column_excess = column_excess,
-            .band_sums = undefined,
             .tone_lut = undefined,
-            .tone_lut_camera = null,
             .workers = undefined,
             .busy = false,
+            .photo = null,
         };
         try pipeline.workers.init(options.thread_count);
     }
@@ -163,20 +185,13 @@ pub const Pipeline = struct {
         frame: *const Frame,
     ) Result {
         assert(pipeline.options.kind == .preview);
-        assert(source.width > 0 and source.height > 0);
-        assert(source.row_bytes >= source.width * 4);
-        begin(pipeline, frame);
-        defer pipeline.busy = false;
-        const width = pipeline.options.output_width_max;
-        const height = pipeline.options.output_height_max;
-        const decoder: SourceSrgb8 = .{
-            .pixels = source.pixels,
-            .width = source.width,
-            .height = source.height,
-            .row_bytes = source.row_bytes,
-        };
-        run_remap(SourceSrgb8, pipeline, decoder, frame, width, height);
-        return process_common(pipeline, frame, width, height, false);
+        const decoder: SourceSrgb8 = .init(&source);
+        const size = preview_size(source, frame, .{
+            .width = pipeline.options.output_width_max,
+            .height = pipeline.options.output_height_max,
+        });
+        const resolved = resolve_look(SourceSrgb8, &decoder, frame, size, .preview);
+        return process(SourceSrgb8, pipeline, &decoder, &resolved, 0);
     }
 
     pub fn process_still(
@@ -186,25 +201,113 @@ pub const Pipeline = struct {
         frame: *const Frame,
     ) Result {
         assert(pipeline.options.kind == .still);
-        begin(pipeline, frame);
-        defer pipeline.busy = false;
+        assert(!frame.movie);
         const profile = profiles.profile_for(frame.camera);
         const decoder: SourceF16 = .{
             .pixels = pipeline.staging(source_width, source_height),
             .width = source_width,
             .height = source_height,
         };
-        const width = profile.native_width;
-        const height = profile.native_height;
-        run_remap(SourceF16, pipeline, decoder, frame, width, height);
-        return process_common(pipeline, frame, width, height, true);
+        const size: Size = .{ .width = profile.native_width, .height = profile.native_height };
+        const resolved = resolve_look(SourceF16, &decoder, frame, size, .still);
+        const shake_px = exposure.shake_length_px(
+            profile,
+            &resolved.virtual,
+            &frame.capture,
+            size.width,
+        );
+        const result = process(SourceF16, pipeline, &decoder, &resolved, shake_px);
+        pipeline.photo = .{ .camera = frame.camera, .result = result };
+        return result;
+    }
+
+    /// The last photo as the file its camera would write. Valid until the next `process_still`.
+    pub fn encode_jpeg(pipeline: *Pipeline, info: *const PhotoInfo) error{NoSpaceLeft}![]const u8 {
+        assert(pipeline.options.kind == .still);
+        assert(!pipeline.busy);
+        const result = pipeline.photo.?.result;
+        const profile = profiles.profile_for(pipeline.photo.?.camera);
+        var buffer: [exif.payload_bytes_max]u8 = undefined;
+        const block = exif.write(profile, &result.virtual, &.{
+            .orientation = info.orientation,
+            .timestamp = info.timestamp,
+            .flash_mode = info.flash_mode,
+            .width = result.output_width,
+            .height = result.output_height,
+        }, &buffer);
+        // The three planes of R lie together, before or after those of F.
+        const planes = 3 * pipeline.plane_capacity;
+        const output_in_first_half = @intFromPtr(result.output_rgba.ptr) <
+            @intFromPtr(pipeline.slab[planes..].ptr);
+        const target = pipeline.slab[if (output_in_first_half) planes else 0..][0..planes];
+        return jpeg.encode(&.{
+            .rgba = result.output_rgba,
+            .width = result.output_width,
+            .height = result.output_height,
+        }, &profile.jpeg.tables, profile.jpeg.subsampling, block, std.mem.sliceAsBytes(target));
     }
 };
 
-fn begin(pipeline: *Pipeline, frame: *const Frame) void {
-    assert(!pipeline.busy);
+/// How a preview frame should look, without rendering it.
+pub fn preview_look(source: SourceBgra8, frame: *const Frame, box: Size) Resolved {
+    const decoder: SourceSrgb8 = .init(&source);
+    return resolve_look(SourceSrgb8, &decoder, frame, preview_size(source, frame, box), .preview);
+}
+
+/// The viewfinder fits the box. A movie has its own size, turned as the source is.
+fn preview_size(source: SourceBgra8, frame: *const Frame, box: Size) Size {
+    assert(source.width > 0);
+    assert(source.height > 0);
+    const profile = profiles.profile_for(frame.camera);
+    if (!frame.movie) return look_module.fitted_size(profile, box.width, box.height);
+    const movie = profile.movie.?;
+    return if (source.height > source.width)
+        .{ .width = movie.height, .height = movie.width }
+    else
+        .{ .width = movie.width, .height = movie.height };
+}
+
+pub const Resolved = struct { look: Look, virtual: exposure.Virtual };
+
+/// Meters the source and decides every number the passes need.
+fn resolve_look(
+    comptime Source: type,
+    source: *const Source,
+    frame: *const Frame,
+    output: Size,
+    kind: Kind,
+) Resolved {
+    assert_frame_valid(frame);
+    const profile = profiles.profile_for(frame.camera);
+    const source_size: Size = .{ .width = source.width, .height = source.height };
+    var geometry = look_module.geometry(
+        profile,
+        frame.zoom,
+        frame.focal_length_35mm_capture,
+        source_size,
+        output,
+    );
+    const spacing = look_module.diagonal(source_size) * geometry.crop /
+        look_module.diagonal(output);
+    geometry.supersample = @intFromFloat(
+        std.math.clamp(@ceil(spacing - Source.spacing_slack), 1, 4),
+    );
+    const metered = meter(Source, source, &geometry);
+    const gain = metered.gain_for(profile.meter_target);
+    var capture = frame.capture;
+    if (kind != .still) capture.iso /= metered.hidden_light();
+    const virtual = exposure.program(profile, frame.zoom, &capture, gain);
+    const look = look_module.resolve(profile, &virtual, &metered, &geometry, &.{
+        .zoom = frame.zoom,
+        .temperature_k = frame.temperature_k,
+        .seed = frame.seed,
+        .picture = if (kind == .still) .photo else if (frame.movie) .movie else .viewfinder,
+    });
+    return .{ .look = look, .virtual = virtual };
+}
+
+fn assert_frame_valid(frame: *const Frame) void {
     assert(@backingInt(frame.camera) < profiles.camera_count);
-    assert(std.math.isFinite(frame.zoom));
     assert(frame.zoom >= 0 and frame.zoom <= 1);
     assert(std.math.isFinite(frame.focal_length_35mm_capture));
     assert(frame.focal_length_35mm_capture > 0);
@@ -213,11 +316,6 @@ fn begin(pipeline: *Pipeline, frame: *const Frame) void {
     assert(std.math.isFinite(frame.capture.exposure_time_s));
     assert(std.math.isFinite(frame.capture.iso));
     assert(std.math.isFinite(frame.capture.aperture));
-    pipeline.busy = true;
-    if (pipeline.tone_lut_camera == null or pipeline.tone_lut_camera.? != frame.camera) {
-        build_tone_lut(profiles.profile_for(frame.camera), &pipeline.tone_lut);
-        pipeline.tone_lut_camera = frame.camera;
-    }
 }
 
 const PlaneSet = [3][]f32;
@@ -232,100 +330,106 @@ fn plane_set(pipeline: *Pipeline, first: u32, width: u32, height: u32) PlaneSet 
     };
 }
 
-fn process_common(
+/// Runs every pass. A shake shorter than a pixel is no shake.
+fn process(
+    comptime Source: type,
     pipeline: *Pipeline,
-    frame: *const Frame,
-    width: u32,
-    height: u32,
-    still: bool,
+    source: *const Source,
+    resolved: *const Resolved,
+    shake_px: f32,
 ) Result {
-    assert(pipeline.busy);
-    assert(width > 0 and height > 0);
-    const profile = profiles.profile_for(frame.camera);
-    const scale = @as(f32, @floatFromInt(@max(width, height))) /
-        @as(f32, @floatFromInt(profile.native_width));
-    const p0 = plane_set(pipeline, 0, width, height);
-    const p3 = plane_set(pipeline, 3, width, height);
+    assert(!pipeline.busy);
+    pipeline.busy = true;
+    defer pipeline.busy = false;
+    const look = &resolved.look;
+    const width = look.geometry.output_width;
+    const height = look.geometry.output_height;
+    var r = plane_set(pipeline, 0, width, height);
+    var f = plane_set(pipeline, 3, width, height);
+    const remap: Remap(Source) = .init(source, r, &look.geometry);
+    run_stage(pipeline, &remap);
+    if (shake_px >= 1) {
+        run_shake(pipeline, r, f, width, height, shake_px, look.seed);
+        std.mem.swap(PlaneSet, &r, &f);
+    }
     const scratch = pipeline.plane(6, width, height);
-
-    const mean_luminance = meter(p0, width, height);
-    const virtual = exposure.program(profile, frame.zoom, &frame.capture, mean_luminance);
-    const shake = exposure.shake_length_px(profile, &virtual, width);
-    var r = p0;
-    var f = p3;
-    if (still and shake >= 1) {
-        run_shake(pipeline, p0, p3, width, height, shake, frame.seed);
-        r = p3;
-        f = p0;
-    }
-    const sigma_a = (profile.blur_sigma_px_center + profile.blur_sigma_px_tele_add * frame.zoom) *
-        scale;
-    const corner = profile.blur_sigma_px_corner;
-    const center = profile.blur_sigma_px_center;
-    const sigma_b = @sqrt(corner * corner - center * center) * scale;
-    // Below the smallest sigma both blurs only copy, which is usual at the viewfinder's scale.
-    if (@max(sigma_a, sigma_b) >= filters.sigma_px_min) {
-        for (r, f) |r_c, f_c| {
-            blur_plane(pipeline, r_c, f_c, scratch, width, height, sigma_a, null);
-            blur_plane(pipeline, f_c, r_c, scratch, width, height, sigma_b, .{ .original = f_c });
-        }
-    }
-    const means = run_stats(pipeline, r, width, height, virtual.gain);
-    run_bloom(pipeline, r, width, height, virtual.gain, profile, scale);
-    run_mega(pipeline, .{ r, f }, width, height, .{
-        .frame = frame,
-        .virtual = &virtual,
-        .means = means,
-        .scale = scale,
-    });
-    finish(pipeline, .{ r, f }, scratch, width, height, profile, &virtual, scale);
+    run_lens_blur(pipeline, look, r, f, scratch);
+    const excess = if (look.smear[0] > 0) run_excess(pipeline, look, r[1]) else null;
+    run_bloom(pipeline, look, r);
+    run_mega(pipeline, look, .{ r, f }, excess);
+    finish(pipeline, look, .{ r, f }, scratch);
     const output = std.mem.sliceAsBytes(f[1]);
     assert(output.len == @as(usize, width) * height * 4);
+    if (look.block_steps[0][0] > 0) {
+        assert(height % blocks.square_size == 0);
+        const block_pass: BlockPass = .{
+            .rgba = output,
+            .width = width,
+            .height = height / blocks.square_size,
+            .look = look,
+        };
+        run_stage(pipeline, &block_pass);
+    }
     return .{
-        .virtual = virtual,
+        .virtual = resolved.virtual,
         .output_width = width,
         .output_height = height,
         .output_rgba = output,
     };
 }
 
-/// Noise reduction, sharpening and RGBA8 output: YCbCr in F becomes RGBA8 in the bytes of F1.
-fn finish(
+/// Blurs R in place, more toward the corners.
+fn run_lens_blur(
     pipeline: *Pipeline,
-    sets: [2]PlaneSet,
+    look: *const Look,
+    r: PlaneSet,
+    f: PlaneSet,
     scratch: []f32,
-    width: u32,
-    height: u32,
-    profile: *const Profile,
-    virtual: *const exposure.Virtual,
-    scale: f32,
 ) void {
+    const width = look.geometry.output_width;
+    const height = look.geometry.output_height;
+    const sigma_center = look.blur_sigma_px_center;
+    const sigma_added = look.blur_sigma_px_corner_added;
+    assert(sigma_center >= 0);
+    assert(sigma_added >= 0);
+    // Below the smallest sigma both blurs only copy, which is usual at the viewfinder's scale.
+    if (@max(sigma_center, sigma_added) < filters.sigma_px_min) return;
+    for (r, f) |r_c, f_c| {
+        blur_plane(pipeline, r_c, f_c, scratch, width, height, sigma_center, null);
+        blur_plane(pipeline, f_c, r_c, scratch, width, height, sigma_added, .{ .original = f_c });
+    }
+}
+
+/// Noise reduction, sharpening, grain and RGBA8 output: YCbCr in F becomes RGBA8 in the bytes of
+/// F1.
+fn finish(pipeline: *Pipeline, look: *const Look, sets: [2]PlaneSet, scratch: []f32) void {
     const r = sets[0];
     const f = sets[1];
+    const width = look.geometry.output_width;
+    const height = look.geometry.output_height;
     assert(scratch.len == r[0].len);
-    assert(virtual.iso > 0);
-    const iso_factor = @sqrt(virtual.iso / 100);
-    const chroma_sigma = @min(profile.nr_chroma_sigma_px * scale * iso_factor, 10);
-    blur_plane(pipeline, f[1], r[1], scratch, width, height, chroma_sigma, null);
-    blur_plane(pipeline, f[2], r[2], scratch, width, height, chroma_sigma, null);
+    for (f[1..], r[1..]) |source, target| {
+        blur_plane(pipeline, source, target, scratch, width, height, look.nr_chroma_sigma_px, null);
+    }
     const sigma_pass: SigmaPass = .{
         .source = f[0],
         .target = r[0],
         .width = width,
         .height = height,
-        .threshold = profile.nr_luma_threshold * iso_factor,
+        .threshold = look.nr_luma_threshold,
     };
     run_stage(pipeline, &sigma_pass);
     // Sharpening: F0 holds the blurred luma; the output stage applies the unsharp mask.
-    const sharpen_sigma = profile.sharpen_sigma_px * scale;
-    const sharpen = sharpen_sigma >= filters.sigma_px_min;
-    if (sharpen) blur_plane(pipeline, r[0], f[0], scratch, width, height, sharpen_sigma, null);
+    const sharpen = look.sharpen_sigma_px >= filters.sigma_px_min;
+    if (sharpen) {
+        blur_plane(pipeline, r[0], f[0], scratch, width, height, look.sharpen_sigma_px, null);
+    }
     const output_pass: OutputPass = .{
         .luma = r[0],
         .blurred = if (sharpen) f[0] else r[0],
         .cb = r[1],
         .cr = r[2],
-        .amount = profile.sharpen_amount,
+        .look = look,
         .out = std.mem.sliceAsBytes(f[1]),
         .width = width,
         .height = height,
@@ -398,6 +502,17 @@ const SourceSrgb8 = struct {
     /// source pixels.
     const spacing_slack: f32 = 0.3;
 
+    fn init(source: *const SourceBgra8) SourceSrgb8 {
+        assert(source.width > 0 and source.height > 0);
+        assert(source.row_bytes >= source.width * 4);
+        return .{
+            .pixels = source.pixels,
+            .width = source.width,
+            .height = source.height,
+            .row_bytes = source.row_bytes,
+        };
+    }
+
     fn texels(source: *const SourceSrgb8, x: U, y: U, channel: u32) V {
         assert(@reduce(.Max, x) < source.width);
         assert(@reduce(.Max, y) < source.height);
@@ -455,52 +570,82 @@ fn sample_source(comptime Source: type, source: *const Source, x: V, y: V, chann
     return top + (bottom - top) * ty;
 }
 
-pub const RemapParams = struct {
+/// Where the lens puts the source: output pixels to source pixels.
+const Projection = struct {
+    output_half: [2]f32,
+    source_half: [2]f32,
+    /// Half-diagonals of the source per output pixel.
+    scale: f32,
+    /// The distortion for a radius in output pixels.
     k1: f32,
-    chromatic_aberration: f32,
-    crop: f32,
-};
 
-fn remap_params(frame: *const Frame) RemapParams {
-    const profile = profiles.profile_for(frame.camera);
-    const zoom = frame.zoom;
-    const k1 = profile.distortion_k1_wide + (profile.distortion_k1_tele -
-        profile.distortion_k1_wide) * zoom;
-    const ca = profile.chromatic_aberration_wide + (profile.chromatic_aberration_tele -
-        profile.chromatic_aberration_wide) * zoom;
-    var crop = frame.focal_length_35mm_capture / exposure.focal_length_35mm_at(profile, zoom);
-    // Keep the distorted corners inside the source.
-    crop = @min(crop, 1 / ((1 + @max(k1, 0)) * (1 + ca)));
-    assert(crop > 0);
-    assert(crop <= 1);
-    return .{ .k1 = k1, .chromatic_aberration = ca, .crop = crop };
-}
+    fn init(shape: *const Geometry) Projection {
+        assert(shape.crop > 0);
+        const output: Size = .{ .width = shape.output_width, .height = shape.output_height };
+        const source: Size = .{ .width = shape.source_width, .height = shape.source_height };
+        const half_diagonal = look_module.diagonal(output) / 2;
+        return .{
+            .output_half = half(output),
+            .source_half = half(source),
+            .scale = look_module.diagonal(source) / 2 * shape.crop / half_diagonal,
+            .k1 = shape.distortion_k1 / (half_diagonal * half_diagonal),
+        };
+    }
+
+    fn half(size: Size) [2]f32 {
+        assert(size.width > 0 and size.height > 0);
+        return .{
+            @as(f32, @floatFromInt(size.width)) / 2,
+            @as(f32, @floatFromInt(size.height)) / 2,
+        };
+    }
+
+    /// Offsets from the source's centre, before each channel's own magnification.
+    fn offsets(projection: *const Projection, x: V, y: f32) [2]V {
+        const u = x - splat(projection.output_half[0]);
+        const v = y - projection.output_half[1];
+        const radial = splat(1) + splat(projection.k1) * (u * u + splat(v * v));
+        const factor = radial * splat(projection.scale);
+        return .{ u * factor, splat(v) * factor };
+    }
+};
 
 fn Remap(comptime Source: type) type {
     return struct {
-        source: Source,
+        source: *const Source,
         out: PlaneSet,
         width: u32,
         height: u32,
-        params: RemapParams,
+        projection: Projection,
+        /// Red, green and blue magnify differently: chromatic aberration.
+        channel_scale: [3]f32,
         supersample: u32,
 
         const Self = @This();
 
+        fn init(source: *const Source, out: PlaneSet, shape: *const Geometry) Self {
+            assert(out[0].len == @as(usize, shape.output_width) * shape.output_height);
+            assert(source.width == shape.source_width);
+            assert(source.height == shape.source_height);
+            const aberration = shape.chromatic_aberration;
+            return .{
+                .source = source,
+                .out = out,
+                .width = shape.output_width,
+                .height = shape.output_height,
+                .projection = .init(shape),
+                .channel_scale = .{ 1 + aberration, 1, 1 - aberration },
+                .supersample = shape.supersample,
+            };
+        }
+
         fn run(remap: *const Self, rows: Rows, band_index: u32) void {
             assert(band_index < band_count);
             assert(rows.end <= remap.height);
-            const w: f32 = @floatFromInt(remap.width);
-            const h: f32 = @floatFromInt(remap.height);
-            const sw: f32 = @floatFromInt(remap.source.width);
-            const sh: f32 = @floatFromInt(remap.source.height);
-            const half_d = @sqrt(w * w + h * h) / 2;
-            const source_scale = @sqrt(sw * sw + sh * sh) / 2 * remap.params.crop;
+            const centre = remap.projection.source_half;
             const ss = remap.supersample;
             const ss_f: f32 = @floatFromInt(ss);
-            const weight = 1 / (ss_f * ss_f);
-            const ca = remap.params.chromatic_aberration;
-            const channel_factor = [3]f32{ 1 + ca, 1, 1 - ca };
+            const weight = splat(1 / (ss_f * ss_f));
             for (rows.begin..rows.end) |y| {
                 var x: u32 = 0;
                 while (x < remap.width) : (x += lanes) {
@@ -509,21 +654,19 @@ fn Remap(comptime Source: type) type {
                     for (0..ss * ss) |sample| {
                         const sample_x: f32 = @floatFromInt(sample % ss);
                         const sample_y: f32 = @floatFromInt(sample / ss);
-                        const px = columns + splat((sample_x + 0.5) / ss_f);
-                        const py = @as(f32, @floatFromInt(y)) + (sample_y + 0.5) / ss_f;
-                        const u = (px - splat(w / 2)) / splat(half_d);
-                        const v = (py - h / 2) / half_d;
-                        const radial = splat(1) + splat(remap.params.k1) * (u * u + splat(v * v));
-                        for (&sum, channel_factor, 0..) |*total, channel, c| {
-                            const factor = radial * splat(channel) * splat(source_scale);
-                            const sx = splat(sw / 2) + u * factor;
-                            const sy = splat(sh / 2) + splat(v) * factor;
-                            total.* += sample_source(Source, &remap.source, sx, sy, @intCast(c));
+                        const offset_x, const offset_y = remap.projection.offsets(
+                            columns + splat((sample_x + 0.5) / ss_f),
+                            @as(f32, @floatFromInt(y)) + (sample_y + 0.5) / ss_f,
+                        );
+                        for (&sum, remap.channel_scale, 0..) |*total, scale, c| {
+                            const sx = splat(centre[0]) + offset_x * splat(scale);
+                            const sy = splat(centre[1]) + offset_y * splat(scale);
+                            total.* += sample_source(Source, remap.source, sx, sy, @intCast(c));
                         }
                     }
                     for (remap.out, sum) |out, total| {
                         const row = out[y * remap.width ..][0..remap.width];
-                        store(f32, lanes, row, x, total * splat(weight));
+                        store(f32, lanes, row, x, total * weight);
                     }
                 }
             }
@@ -531,81 +674,60 @@ fn Remap(comptime Source: type) type {
     };
 }
 
-fn run_remap(
+/// Reads a sparse grid of the output's pixels straight from the source.
+fn meter(
     comptime Source: type,
-    pipeline: *Pipeline,
-    source: Source,
-    frame: *const Frame,
-    width: u32,
-    height: u32,
-) void {
-    const aspect_source = @as(f32, @floatFromInt(source.width)) /
-        @as(f32, @floatFromInt(source.height));
-    const aspect_output = @as(f32, @floatFromInt(width)) / @as(f32, @floatFromInt(height));
-    assert(@abs(aspect_source / aspect_output - 1) < 0.01);
-    const params = remap_params(frame);
-    const out = plane_set(pipeline, 0, width, height);
-    remap_into(Source, pipeline, source, params, out, width, height);
-}
-
-fn remap_into(
-    comptime Source: type,
-    pipeline: *Pipeline,
-    source: Source,
-    params: RemapParams,
-    out: PlaneSet,
-    out_w: u32,
-    out_h: u32,
-) void {
-    assert(out[0].len == @as(usize, out_w) * out_h);
-    assert(params.crop > 0);
-    const sw: f32 = @floatFromInt(source.width);
-    const sh: f32 = @floatFromInt(source.height);
-    const ow: f32 = @floatFromInt(out_w);
-    const oh: f32 = @floatFromInt(out_h);
-    const ratio = @sqrt(sw * sw + sh * sh) * params.crop / @sqrt(ow * ow + oh * oh);
-    const samples = std.math.clamp(@ceil(ratio - Source.spacing_slack), 1, 4);
-    const supersample: u32 = @intFromFloat(samples);
-    const remap: Remap(Source) = .{
-        .source = source,
-        .out = out,
-        .width = out_w,
-        .height = out_h,
-        .params = params,
-        .supersample = supersample,
-    };
-    run_stage(pipeline, &remap);
-}
-
-// Meter, shake, blur.
-
-fn meter(planes: PlaneSet, width: u32, height: u32) f32 {
-    assert(planes[0].len == @as(usize, width) * height);
-    assert(width > 0 and height > 0);
-    const w: f32 = @floatFromInt(width);
-    const h: f32 = @floatFromInt(height);
-    const half_d = @sqrt(w * w + h * h) / 2;
-    var sum: f64 = 0;
-    var weight_sum: f64 = 0;
+    source: *const Source,
+    shape: *const Geometry,
+) look_module.Metered {
+    assert(shape.output_width > 0);
+    assert(shape.output_height > 0);
+    const projection: Projection = .init(shape);
+    const size: Size = .{ .width = shape.output_width, .height = shape.output_height };
+    const half_diagonal = look_module.diagonal(size) / 2;
+    // The weight is three times higher in the centre than at the edges.
+    const falloff = -1 / (2 * 0.3 * 0.3 * half_diagonal * half_diagonal);
+    var metered: look_module.Metered = .{};
+    var sums: [3]f64 = @splat(0);
+    var count: f64 = 0;
     var y: u32 = 0;
-    while (y < height) : (y += 8) {
+    while (y < size.height) : (y += meter_spacing) {
         var x: u32 = 0;
-        while (x < width) : (x += 8) {
-            const index = @as(usize, y) * width + x;
-            // Clipped at white like a sensor's meter: RAW input carries lamps at up to 9x white,
-            // which would otherwise pull the exposure down by several stops.
-            const luma = @min(0.2126 * planes[0][index] + 0.7152 * planes[1][index] +
-                0.0722 * planes[2][index], 1);
-            const u = (@as(f32, @floatFromInt(x)) + 0.5 - w / 2) / half_d;
-            const v = (@as(f32, @floatFromInt(y)) + 0.5 - h / 2) / half_d;
-            const weight = 1 + 2 * @exp(-(u * u + v * v) / (2 * 0.3 * 0.3));
-            sum += luma * weight;
-            weight_sum += weight;
+        while (x < size.width) : (x += meter_spacing * lanes) {
+            const columns = splat(@floatFromInt(x)) +
+                std.simd.iota(f32, lanes) * splat(meter_spacing);
+            const inside = columns < splat(@floatFromInt(size.width));
+            const centre_x = columns + splat(0.5);
+            const centre_y = @as(f32, @floatFromInt(y)) + 0.5;
+            const offset_x, const offset_y = projection.offsets(centre_x, centre_y);
+            const sx = splat(projection.source_half[0]) + offset_x;
+            const sy = splat(projection.source_half[1]) + offset_y;
+            var rgb: [3]V = undefined;
+            for (&rgb, &sums, 0..) |*channel, *sum, c| {
+                const values = sample_source(Source, source, sx, sy, @intCast(c));
+                channel.* = @select(f32, inside, values, splat(0));
+                sum.* += @reduce(.Add, channel.*);
+            }
+            count += @floatFromInt(std.simd.countTrues(inside));
+            const dx = centre_x - splat(projection.output_half[0]);
+            const dy = centre_y - projection.output_half[1];
+            const weight = splat(1) + splat(2) *
+                @exp((dx * dx + splat(dy * dy)) * splat(falloff));
+            const luminances: [lanes]f32 = luminance_of(rgb);
+            const weights: [lanes]f32 = @select(f32, inside, weight, splat(0));
+            for (luminances, weights) |luminance, w| metered.add(luminance, w);
         }
     }
-    assert(weight_sum > 0);
-    return @floatCast(sum / weight_sum);
+    assert(count > 0);
+    for (&metered.means, sums) |*mean, sum| mean.* = @floatCast(sum / count);
+    return metered;
 }
+
+fn luminance_of(rgb: [3]V) V {
+    return splat(0.2126) * rgb[0] + splat(0.7152) * rgb[1] + splat(0.0722) * rgb[2];
+}
+
+// Shake and blur.
 
 const ShakePass = struct {
     source: PlaneSet,
@@ -732,68 +854,53 @@ fn blur_plane(
     run_stage(pipeline, &pass);
 }
 
-// Stats and bloom.
+// Smear and bloom.
 
-const StatsPass = struct {
-    planes: PlaneSet,
+/// How far each column of the sensor is overexposed on average. The columns run along the picture's
+/// short side, whichever way the camera is held.
+const ExcessPass = struct {
+    green: []const f32,
     width: u32,
     height: u32,
     gain: f32,
     column_excess: []f32,
-    band_sums: *[band_count][3]f64,
 
-    fn run(stats: *const StatsPass, rows: Rows, band_index: u32) void {
+    fn run(pass: *const ExcessPass, rows: Rows, band_index: u32) void {
         assert(band_index < band_count);
-        assert(rows.end <= stats.height);
-        const excess = stats.column_excess[band_index * stats.width ..][0..stats.width];
+        assert(rows.end <= pass.height);
+        const turned = pass.height > pass.width;
+        const column_count = @max(pass.width, pass.height);
+        const excess = pass.column_excess[band_index * column_count ..][0..column_count];
         @memset(excess, 0);
-        var sums: [3]f64 = .{ 0, 0, 0 };
         for (rows.begin..rows.end) |y| {
-            const offset = y * stats.width;
-            for (0..3) |c| {
-                const row = stats.planes[c][offset..][0..stats.width];
-                var row_sum = splat(0);
-                var x: u32 = 0;
-                while (x < stats.width) : (x += lanes) row_sum += load(row, x);
-                sums[c] += @reduce(.Add, row_sum);
-            }
-            for (excess, stats.planes[1][offset..][0..stats.width]) |*e, g| {
-                e.* += @max(g * stats.gain - 1, 0);
+            for (pass.green[y * pass.width ..][0..pass.width], 0..) |g, x| {
+                excess[if (turned) y else x] += @max(g * pass.gain - 1, 0);
             }
         }
-        stats.band_sums[band_index] = sums;
     }
 };
 
-/// Returns the per-channel means and leaves the smear profile in row 0 of `column_excess`.
-fn run_stats(pipeline: *Pipeline, planes: PlaneSet, width: u32, height: u32, gain: f32) [3]f32 {
-    assert(width <= pipeline.options.output_width_max);
-    assert(gain > 0);
-    const stats: StatsPass = .{
-        .planes = planes,
+fn run_excess(pipeline: *Pipeline, look: *const Look, green: []const f32) []const f32 {
+    const width = look.geometry.output_width;
+    const height = look.geometry.output_height;
+    const column_count = @max(width, height);
+    assert(pipeline.column_excess.len >= band_count * column_count);
+    const pass: ExcessPass = .{
+        .green = green,
         .width = width,
         .height = height,
-        .gain = gain,
+        .gain = look.gain,
         .column_excess = pipeline.column_excess,
-        .band_sums = &pipeline.band_sums,
     };
-    run_stage(pipeline, &stats);
-    var totals: [3]f64 = .{ 0, 0, 0 };
-    for (pipeline.band_sums) |sums| {
-        for (&totals, sums) |*total, sum| total.* += sum;
-    }
-    const excess = pipeline.column_excess[0..width];
+    run_stage(pipeline, &pass);
+    const excess = pipeline.column_excess[0..column_count];
     for (1..band_count) |band| {
-        for (excess, pipeline.column_excess[band * width ..][0..width]) |*sum, e| sum.* += e;
+        const more = pipeline.column_excess[band * column_count ..][0..column_count];
+        for (excess, more) |*sum, e| sum.* += e;
     }
-    const h: f32 = @floatFromInt(height);
-    for (excess) |*sum| sum.* /= h;
-    const pixels: f64 = @floatFromInt(@as(u64, width) * height);
-    return .{
-        @floatCast(totals[0] / pixels),
-        @floatCast(totals[1] / pixels),
-        @floatCast(totals[2] / pixels),
-    };
+    const length: f32 = @floatFromInt(@min(width, height));
+    for (excess) |*sum| sum.* /= length;
+    return excess;
 }
 
 const BloomDownsample = struct {
@@ -833,41 +940,44 @@ const BloomDownsample = struct {
     }
 };
 
-fn run_bloom(
-    pipeline: *Pipeline,
-    planes: PlaneSet,
-    width: u32,
-    height: u32,
-    gain: f32,
-    profile: *const Profile,
-    scale: f32,
-) void {
-    assert(gain > 0);
-    assert(scale > 0);
-    const bloom_width = @divCeil(width, bloom_scale);
-    const bloom_height = @divCeil(height, bloom_scale);
-    const bloom: PlaneSet = .{
-        pipeline.bloom_plane(0, bloom_width, bloom_height),
-        pipeline.bloom_plane(1, bloom_width, bloom_height),
-        pipeline.bloom_plane(2, bloom_width, bloom_height),
-    };
+fn run_bloom(pipeline: *Pipeline, look: *const Look, planes: PlaneSet) void {
+    assert(look.gain > 0);
+    const bloom = bloom_set(pipeline, look);
+    const width = @divCeil(look.geometry.output_width, bloom_scale);
+    const height = @divCeil(look.geometry.output_height, bloom_scale);
     const down: BloomDownsample = .{
         .planes = planes,
-        .width = width,
-        .image_height = height,
+        .width = look.geometry.output_width,
+        .image_height = look.geometry.output_height,
         .bloom = bloom,
-        .bloom_width = bloom_width,
-        .height = bloom_height,
-        .gain = gain,
-        .threshold = profile.bloom_threshold,
+        .bloom_width = width,
+        .height = height,
+        .gain = look.gain,
+        .threshold = look.bloom_threshold,
     };
     run_stage(pipeline, &down);
-    const scratch = pipeline.bloom_plane(3, bloom_width, bloom_height);
-    const sigma = profile.bloom_sigma_px * scale / bloom_scale;
-    for (bloom) |b| blur_plane(pipeline, b, b, scratch, bloom_width, bloom_height, sigma, null);
+    const scratch = pipeline.bloom_plane(3, width, height);
+    if (look.fringe_strength > 0) {
+        const fringe = pipeline.bloom_plane(4, width, height);
+        blur_plane(pipeline, bloom[1], fringe, scratch, width, height, 0.5, null);
+    }
+    const sigma = look.bloom_sigma_px / bloom_scale;
+    for (bloom) |b| blur_plane(pipeline, b, b, scratch, width, height, sigma, null);
 }
 
-// The pointwise mega-pass: exposure, flare, bloom, vignette, smear, noise, white balance, hue map,
+fn bloom_set(pipeline: *Pipeline, look: *const Look) PlaneSet {
+    const width = @divCeil(look.geometry.output_width, bloom_scale);
+    const height = @divCeil(look.geometry.output_height, bloom_scale);
+    assert(width > 0);
+    assert(height > 0);
+    return .{
+        pipeline.bloom_plane(0, width, height),
+        pipeline.bloom_plane(1, width, height),
+        pipeline.bloom_plane(2, width, height),
+    };
+}
+
+// The pointwise mega-pass: exposure, flare, bloom, vignette, smear, white balance, hue map,
 // saturation, tone curve, and conversion to JPEG YCbCr.
 
 const MegaPass = struct {
@@ -875,25 +985,13 @@ const MegaPass = struct {
     target: PlaneSet,
     width: u32,
     height: u32,
-    gain: f32,
-    flare_add: [3]f32,
+    look: *const Look,
     bloom: PlaneSet,
+    /// The green bloom, almost sharp. Only valid with a fringe.
+    fringe: []const f32,
     bloom_width: u32,
     bloom_height: u32,
-    bloom_strength: f32,
-    vignette_r2: [3]f32,
-    vignette_r4: [3]f32,
-    smear_strength: f32,
-    column_excess: []const f32,
-    noise_shot: f32,
-    noise_read: f32,
-    noise_scale: f32,
-    seed: u32,
-    /// Chroma noise blocks are `1 << block_shift` pixels wide.
-    block_shift: u5,
-    white_balance: [3]f32,
-    hue_map: ?*const HueMap,
-    saturation: f32,
+    column_excess: ?[]const f32,
     tone_lut: *const [tone_lut_size]f32,
 
     fn run(mega: *const MegaPass, rows: Rows, band_index: u32) void {
@@ -910,42 +1008,51 @@ const MegaPass = struct {
         }
     }
 
-    /// Light on the emulated sensor, after the sensor clip, for one vector of pixels.
+    /// Light on the emulated sensor for one vector of pixels.
     fn sensor(mega: *const MegaPass, x: u32, y: u32) [3]V {
         assert(x < mega.width);
         assert(y < mega.height);
+        const look = mega.look;
         const half_w = @as(f32, @floatFromInt(mega.width)) / 2;
         const half_h = @as(f32, @floatFromInt(mega.height)) / 2;
         const dx = splat(@floatFromInt(x)) + filters.pixel_centres - splat(half_w);
         const dy = @as(f32, @floatFromInt(y)) + 0.5 - half_h;
         const r2 = (dx * dx + splat(dy * dy)) / splat(half_w * half_w + half_h * half_h);
         const r4 = r2 * r2;
-        const columns = @as(U, @splat(x)) + std.simd.iota(u32, lanes);
-        const position = filters.noise_position(mega.seed, columns, y);
-        const n_luma = filters.normal_approx(filters.noise_channel(position, 3));
-        const shift = mega.block_shift;
-        const block = filters.noise_position(mega.seed, columns >> @splat(shift), y >> shift);
-        const excess = load(mega.column_excess, x);
+        const excess = if (mega.column_excess) |columns|
+            if (mega.height > mega.width) splat(columns[y]) else load(columns, x)
+        else
+            splat(0);
+        const fringe = mega.fringe_at(x, y);
         var out: [3]V = undefined;
         for (&out, 0..) |*channel, c| {
             const row = mega.source[c][@as(usize, y) * mega.width ..][0..mega.width];
-            var v = load(row, x) * splat(mega.gain) + splat(mega.flare_add[c]);
-            v += splat(mega.bloom_strength) * mega.bloom_at(c, x, y);
-            v *= splat(1) - splat(mega.vignette_r2[c]) * r2 - splat(mega.vignette_r4[c]) * r4;
-            v += splat(mega.smear_strength) * excess;
-            const variance = @max(v, splat(0)) * splat(mega.noise_shot) +
-                splat(mega.noise_read * mega.noise_read);
-            const sigma = @sqrt(variance) * splat(mega.noise_scale);
-            const n_chroma = filters.normal_approx(filters.noise_channel(block, @intCast(c)));
-            v += sigma * (splat(0.6) * n_luma + splat(0.8) * n_chroma);
-            channel.* = @min(@max(v, splat(0)), splat(1));
+            var v = load(row, x) * splat(look.gain) + splat(look.flare_add[c]);
+            v += splat(look.bloom_strength) * mega.bloom_at(mega.bloom[c], x, y);
+            if (c != 1) v += fringe;
+            v *= splat(1) - splat(look.vignette_r2[c]) * r2 - splat(look.vignette_r4[c]) * r4;
+            v += splat(look.smear[c]) * excess;
+            channel.* = @max(v, splat(0));
         }
         return out;
     }
 
-    /// Bilinear upsample of one bloom channel. The vector spans one bloom texel: its left half
+    /// The purple light at an edge: overexposure nearby that the pixel does not have itself, so a
+    /// bright sky stays clean.
+    fn fringe_at(mega: *const MegaPass, x: u32, y: u32) V {
+        const look = mega.look;
+        assert(look.fringe_strength >= 0);
+        if (look.fringe_strength == 0) return splat(0);
+        const green = mega.source[1][@as(usize, y) * mega.width ..][0..mega.width];
+        const clipped = @min(load(green, x) * splat(look.gain), splat(1));
+        const own = @max(clipped - splat(look.bloom_threshold), splat(0));
+        const near = mega.bloom_at(mega.fringe, x, y);
+        return splat(look.fringe_strength) * @max(near - own, splat(0));
+    }
+
+    /// Bilinear upsample of one bloom plane. The vector spans one bloom texel: its left half
     /// blends from the texel before, its right half toward the texel after.
-    fn bloom_at(mega: *const MegaPass, c: usize, x: u32, y: u32) V {
+    fn bloom_at(mega: *const MegaPass, plane: []const f32, x: u32, y: u32) V {
         assert(x % bloom_scale == 0);
         assert(mega.bloom_width == @divCeil(mega.width, bloom_scale));
         const centre = (@as(f32, @floatFromInt(y)) + 0.5) / bloom_scale - 0.5;
@@ -959,7 +1066,7 @@ const MegaPass = struct {
             @select(f32, right, splat(-0.5), splat(0.5));
         var ends: [2]V = undefined;
         for (&ends, [2]u32{ y0, @min(y0 + 1, mega.bloom_height - 1) }) |*end, line| {
-            const row = mega.bloom[c][@as(usize, line) * mega.bloom_width ..][0..mega.bloom_width];
+            const row = plane[@as(usize, line) * mega.bloom_width ..][0..mega.bloom_width];
             const a = @select(f32, right, splat(row[column]), splat(row[before]));
             const b = @select(f32, right, splat(row[after]), splat(row[column]));
             end.* = a + (b - a) * tx;
@@ -967,15 +1074,19 @@ const MegaPass = struct {
         return ends[0] + (ends[1] - ends[0]) * splat(fy - @as(f32, @floatFromInt(y0)));
     }
 
-    /// White balance, hue map, saturation, tone curve, and RGB to JPEG YCbCr.
-    fn develop(mega: *const MegaPass, linear: [3]V) [3]V {
-        assert(@reduce(.Min, linear[0]) >= 0);
-        assert(mega.saturation > 0);
+    /// White balance, sensor clip, hue map, saturation, tone curve, and RGB to JPEG YCbCr.
+    fn develop(mega: *const MegaPass, light: [3]V) [3]V {
+        const look = mega.look;
+        assert(@reduce(.Min, light[0]) >= 0);
+        assert(look.saturation > 0);
+        // Clipped after the white balance, so overexposed areas are white under any cast.
         var rgb: [3]V = undefined;
-        for (&rgb, linear, mega.white_balance) |*out, v, gain| out.* = v * splat(gain);
-        if (mega.hue_map) |map| rgb = hue_adjust(map, rgb);
-        const luma = splat(0.2126) * rgb[0] + splat(0.7152) * rgb[1] + splat(0.0722) * rgb[2];
-        const s = mega.saturation;
+        for (&rgb, light, look.white_balance) |*out, v, gain| {
+            out.* = @min(v * splat(gain), splat(1));
+        }
+        rgb = hue_adjust(&look.hue_map, rgb);
+        const luma = luminance_of(rgb);
+        const s = look.saturation;
         for (&rgb) |*v| {
             const saturated = @max(splat(s) * v.* + splat(1 - s) * luma, splat(0));
             const lut_position = @round(@min(saturated, splat(1)) * splat(tone_lut_size - 1));
@@ -992,52 +1103,29 @@ const MegaPass = struct {
     }
 };
 
-const MegaInputs = struct {
-    frame: *const Frame,
-    virtual: *const exposure.Virtual,
-    means: [3]f32,
-    scale: f32,
-};
-
-fn run_mega(pipeline: *Pipeline, sets: [2]PlaneSet, width: u32, height: u32, in: MegaInputs) void {
-    assert(in.scale > 0);
-    assert(in.virtual.gain > 0);
-    const profile = profiles.profile_for(in.frame.camera);
-    const gain = in.virtual.gain;
-    const iso_factor = in.virtual.iso / 100;
-    const bloom_width = @divCeil(width, bloom_scale);
-    const bloom_height = @divCeil(height, bloom_scale);
+fn run_mega(
+    pipeline: *Pipeline,
+    look: *const Look,
+    sets: [2]PlaneSet,
+    column_excess: ?[]const f32,
+) void {
+    assert(look.gain > 0);
+    for (&pipeline.tone_lut, 0..) |*entry, index| {
+        entry.* = look_module.tone(look, @as(f32, @floatFromInt(index)) / (tone_lut_size - 1));
+    }
+    const bloom_width = @divCeil(look.geometry.output_width, bloom_scale);
+    const bloom_height = @divCeil(look.geometry.output_height, bloom_scale);
     const mega: MegaPass = .{
         .source = sets[0],
         .target = sets[1],
-        .width = width,
-        .height = height,
-        .gain = gain,
-        .flare_add = .{
-            profile.flare * in.means[0] * gain,
-            profile.flare * in.means[1] * gain,
-            profile.flare * in.means[2] * gain,
-        },
-        .bloom = .{
-            pipeline.bloom_plane(0, bloom_width, bloom_height),
-            pipeline.bloom_plane(1, bloom_width, bloom_height),
-            pipeline.bloom_plane(2, bloom_width, bloom_height),
-        },
+        .width = look.geometry.output_width,
+        .height = look.geometry.output_height,
+        .look = look,
+        .bloom = bloom_set(pipeline, look),
+        .fringe = pipeline.bloom_plane(4, bloom_width, bloom_height),
         .bloom_width = bloom_width,
         .bloom_height = bloom_height,
-        .bloom_strength = profile.bloom_strength,
-        .vignette_r2 = lerp3(profile.vignette_r2_wide, profile.vignette_r2_tele, in.frame.zoom),
-        .vignette_r4 = lerp3(profile.vignette_r4_wide, profile.vignette_r4_tele, in.frame.zoom),
-        .smear_strength = profile.smear_strength,
-        .column_excess = pipeline.column_excess[0..width],
-        .noise_shot = profile.noise_shot * iso_factor,
-        .noise_read = profile.noise_read * iso_factor,
-        .noise_scale = in.scale,
-        .seed = in.frame.seed,
-        .block_shift = if (in.scale < 0.75) 0 else 1,
-        .white_balance = exposure.white_balance_gains(profile, in.frame.temperature_k),
-        .hue_map = if (profile.hue_map) |*map| map else null,
-        .saturation = profile.saturation,
+        .column_excess = column_excess,
         .tone_lut = &pipeline.tone_lut,
     };
     run_stage(pipeline, &mega);
@@ -1045,7 +1133,7 @@ fn run_mega(pipeline: *Pipeline, sets: [2]PlaneSet, width: u32, height: u32, in:
 
 /// Moves hue, saturation and value by the map, interpolated between its six hues; greys pass
 /// through.
-fn hue_adjust(map: *const HueMap, rgb: [3]V) [3]V {
+fn hue_adjust(map: *const [6][3]f32, rgb: [3]V) [3]V {
     for (rgb) |channel| assert(@reduce(.Min, channel) >= 0);
     const max = @max(rgb[0], rgb[1], rgb[2]);
     const chroma = max - @min(rgb[0], rgb[1], rgb[2]);
@@ -1058,9 +1146,9 @@ fn hue_adjust(map: *const HueMap, rgb: [3]V) [3]V {
     hue = @select(f32, hue < splat(0), hue + splat(6), hue);
     const sectors = @min(@as(U, @intFromFloat(hue)), @as(U, @splat(5)));
     const t = hue - @as(V, @floatFromInt(sectors));
-    const saturation_gain = hue_map_at(map, "saturation", sectors, t);
-    const value_gain = hue_map_at(map, "value", sectors, t);
-    hue = wrap_hue(hue + hue_map_at(map, "shift_degrees", sectors, t) / splat(60));
+    const saturation_gain = hue_map_at(map, 1, sectors, t);
+    const value_gain = hue_map_at(map, 2, sectors, t);
+    hue = wrap_hue(hue + hue_map_at(map, 0, sectors, t) / splat(60));
     const saturation_in = chroma / @select(f32, grey, splat(1), max);
     const saturation = @min(saturation_in * saturation_gain, splat(1));
     // Scaled by saturation so value stays continuous where greys pass through unchanged.
@@ -1075,15 +1163,15 @@ fn hue_adjust(map: *const HueMap, rgb: [3]V) [3]V {
     return out;
 }
 
-/// One field of the map, interpolated from each lane's sector toward the next.
-fn hue_map_at(map: *const HueMap, comptime field: []const u8, sectors: U, t: V) V {
+/// One column of the map, interpolated from each lane's sector toward the next.
+fn hue_map_at(map: *const [6][3]f32, column: u32, sectors: U, t: V) V {
     assert(@reduce(.Max, sectors) < map.len);
     const indices: [lanes]u32 = sectors;
     var from: [lanes]f32 = undefined;
     var to: [lanes]f32 = undefined;
     for (&from, &to, indices) |*a, *b, sector| {
-        a.* = @field(map[sector], field);
-        b.* = @field(map[(sector + 1) % 6], field);
+        a.* = map[sector][column];
+        b.* = map[(sector + 1) % 6][column];
     }
     return @as(V, from) + (@as(V, to) - @as(V, from)) * t;
 }
@@ -1094,38 +1182,6 @@ fn wrap_hue(hue: V) V {
     assert(@reduce(.Max, hue) < 12);
     const raised = @select(f32, hue < splat(0), hue + splat(6), hue);
     return @select(f32, raised >= splat(6), raised - splat(6), raised);
-}
-
-fn lerp3(wide: [3]f32, tele: [3]f32, zoom: f32) [3]f32 {
-    assert(zoom >= 0 and zoom <= 1);
-    var out: [3]f32 = undefined;
-    for (&out, wide, tele) |*value, a, b| value.* = a + (b - a) * zoom;
-    return out;
-}
-
-fn srgb_oetf(x: f32) f32 {
-    assert(x >= 0);
-    assert(x <= 1);
-    return if (x <= 0.0031308) 12.92 * x else 1.055 * std.math.pow(f32, x, 1.0 / 2.4) - 0.055;
-}
-
-/// Linear light to display value: a black clip, sRGB encoding, an S-curve, and a black lift.
-fn build_tone_lut(profile: *const Profile, lut: *[tone_lut_size]f32) void {
-    assert(@abs(profile.tone_contrast) < 1);
-    assert(profile.tone_black_lift >= 0);
-    assert(profile.tone_black_clip >= 0);
-    assert(profile.tone_black_clip < 1);
-    const k = profile.tone_contrast;
-    const lift = profile.tone_black_lift;
-    const clip = profile.tone_black_clip;
-    for (lut, 0..) |*entry, index| {
-        const x = @as(f32, @floatFromInt(index)) / (tone_lut_size - 1);
-        var v = srgb_oetf(@max(x - clip, 0) / (1 - clip));
-        v += k * v * (1 - v) * (2 * v - 1);
-        entry.* = lift + (1 - lift) * v;
-    }
-    lut[0] = lift;
-    lut[tone_lut_size - 1] = 1;
 }
 
 // Noise reduction and output.
@@ -1157,7 +1213,7 @@ const OutputPass = struct {
     blurred: []const f32,
     cb: []const f32,
     cr: []const f32,
-    amount: f32,
+    look: *const Look,
     out: []u8,
     width: u32,
     height: u32,
@@ -1165,22 +1221,43 @@ const OutputPass = struct {
     fn run(pass: *const OutputPass, rows: Rows, band_index: u32) void {
         assert(band_index < band_count);
         assert(pass.out.len == @as(usize, pass.width) * pass.height * 4);
-        const end = @as(usize, rows.end) * pass.width;
-        var index = @as(usize, rows.begin) * pass.width;
-        while (index < end) : (index += lanes) {
-            const luma = load(pass.luma[0..end], index);
-            const blurred = load(pass.blurred[0..end], index);
-            const cb = load(pass.cb[0..end], index);
-            const cr = load(pass.cr[0..end], index);
-            // Unsharp mask without a clamp: the clamp at output makes the overshoot halos.
-            const y = luma + splat(pass.amount) * (luma - blurred);
-            store(u8, lanes * 4, pass.out[0 .. end * 4], index * 4, std.simd.interlace(.{
-                to_bytes(y + splat(1.402) * cr),
-                to_bytes(y - splat(0.344136) * cb - splat(0.714136) * cr),
-                to_bytes(y + splat(1.772) * cb),
-                @as(@Vector(lanes, u8), @splat(255)),
-            }));
+        for (rows.begin..rows.end) |y| {
+            const begin = y * pass.width;
+            const end = begin + pass.width;
+            var x: u32 = 0;
+            while (x < pass.width) : (x += lanes) {
+                const luma = load(pass.luma[begin..end], x);
+                const blurred = load(pass.blurred[begin..end], x);
+                // Unsharp mask without a clamp: the clamp at output makes the overshoot halos.
+                const sharp = luma + splat(pass.look.sharpen_amount) * (luma - blurred);
+                const grain = filters.grain(pass.look, sharp, x, @intCast(y));
+                const l = sharp + grain[0];
+                const cb = load(pass.cb[begin..end], x) + grain[1];
+                const cr = load(pass.cr[begin..end], x) + grain[2];
+                const bytes = pass.out[begin * 4 .. end * 4];
+                store(u8, lanes * 4, bytes, @as(usize, x) * 4, std.simd.interlace(.{
+                    to_bytes(l + splat(1.402) * cr),
+                    to_bytes(l - splat(0.344136) * cb - splat(0.714136) * cr),
+                    to_bytes(l + splat(1.772) * cb),
+                    @as(@Vector(lanes, u8), @splat(255)),
+                }));
+            }
         }
+    }
+};
+
+/// The codec of a movie.
+const BlockPass = struct {
+    rgba: []u8,
+    width: u32,
+    /// Rows of squares, which the bands split.
+    height: u32,
+    look: *const Look,
+
+    fn run(pass: *const BlockPass, rows: Rows, band_index: u32) void {
+        assert(band_index < band_count);
+        assert(rows.end <= pass.height);
+        blocks.compress_rows(pass.rgba, pass.width, pass.look, rows.begin, rows.end);
     }
 };
 
@@ -1189,16 +1266,36 @@ fn to_bytes(values: V) @Vector(lanes, u8) {
     return @intFromFloat(@round(unit * splat(255)));
 }
 
-test "tone lut: monotonic from the black lift to 1" {
-    // Goal: the tone curve never inverts. Method: build each profile's LUT and scan it.
-    for (&profiles.all.values) |*profile| {
-        var lut: [tone_lut_size]f32 = undefined;
-        build_tone_lut(profile, &lut);
-        try std.testing.expectEqual(profile.tone_black_lift, lut[0]);
-        try std.testing.expectEqual(@as(f32, 1), lut[tone_lut_size - 1]);
-        for (lut[1..], lut[0 .. tone_lut_size - 1]) |next, previous| {
+test "tone: monotonic from the black lift to 1" {
+    // Goal: no camera's tone curve ever inverts. Method: build each camera's look and scan it.
+    for (std.enums.values(Camera)) |camera| {
+        const pixels: [4 * 4]u8 = @splat(128);
+        const source: SourceBgra8 = .{ .pixels = &pixels, .width = 2, .height = 2, .row_bytes = 8 };
+        const resolved = preview_look(source, &.{
+            .camera = camera,
+            .zoom = 0,
+            .capture = .{
+                .metadata_valid = false,
+                .exposure_time_s = 0,
+                .iso = 0,
+                .aperture = 0,
+                .flash_fired = false,
+            },
+            .focal_length_35mm_capture = 26,
+            .temperature_k = 0,
+            .movie = false,
+            .seed = 0,
+        }, .{ .width = 48, .height = 64 });
+        const lift = profiles.profile_for(camera).tone_black_lift;
+        var previous = look_module.tone(&resolved.look, 0);
+        try std.testing.expectApproxEqAbs(lift, previous, 1e-6);
+        for (1..tone_lut_size) |index| {
+            const x = @as(f32, @floatFromInt(index)) / (tone_lut_size - 1);
+            const next = look_module.tone(&resolved.look, x);
             try std.testing.expect(next >= previous);
+            previous = next;
         }
+        try std.testing.expectApproxEqAbs(@as(f32, 1), previous, 1e-5);
     }
 }
 
@@ -1225,8 +1322,17 @@ test "remap: identity settings reproduce the source" {
     pipeline.busy = true;
     defer pipeline.busy = false;
     const out = plane_set(&pipeline, 0, width, height);
-    const identity: RemapParams = .{ .k1 = 0, .chromatic_aberration = 0, .crop = 1 };
-    remap_into(SourceF16, &pipeline, source, identity, out, width, height);
+    const remap: Remap(SourceF16) = .init(&source, out, &.{
+        .source_width = width,
+        .source_height = height,
+        .output_width = width,
+        .output_height = height,
+        .supersample = 1,
+        .crop = 1,
+        .distortion_k1 = 0,
+        .chromatic_aberration = 0,
+    });
+    run_stage(&pipeline, &remap);
     for (0..width * height) |index| {
         for (0..3) |c| {
             const expected: f32 = pixels[index * 4 + c];
@@ -1260,6 +1366,7 @@ fn render_test_preview(thread_count: u32, seed: u32, output: []u8) !void {
         },
         .focal_length_35mm_capture = 26,
         .temperature_k = 3200,
+        .movie = false,
         .seed = seed,
     };
     const result = pipeline.process_preview(.{

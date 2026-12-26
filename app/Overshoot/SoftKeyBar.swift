@@ -13,13 +13,19 @@ struct SoftKeyBar: View {
         layout {
             Button(action: openGallery) { GalleryKey(thumbnail: model.lastThumbnail) }
                 .accessibilityLabel("Gallery")
+                .disabled(model.movieStart != nil)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Button { model.shutter() } label: { ShutterKey() }
-                .buttonStyle(ShutterKeyStyle())
-                .accessibilityLabel("Take photo")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            let recording = model.movieStart != nil
+            Button { model.shutter() } label: {
+                ShutterKey(symbol: recording ? "stop.fill" : model.takesMovies ? "video.fill" : "camera.fill")
+            }
+            .buttonStyle(ShutterKeyStyle())
+            .accessibilityLabel(recording ? "Stop the movie" : model.takesMovies ? "Record a movie" : "Take photo")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             Button("Menu", action: openMenu)
                 .buttonStyle(SoftKeyStyle())
+                .disabled(recording)
+                .opacity(recording ? 0.5 : 1)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .buttonStyle(.plain)
@@ -51,13 +57,15 @@ private struct GalleryKey: View {
 
 /// The Cyber-shot capture key: a silver dome in an orange ring.
 private struct ShutterKey: View {
+    let symbol: String
+
     var body: some View {
         ZStack {
             Circle().fill(Theme.orange)
             Circle()
                 .fill(LinearGradient(colors: [.white, Theme.silver, Color(white: 0.45)], startPoint: .top, endPoint: .bottom))
                 .padding(6)
-            Image(systemName: "camera.fill")
+            Image(systemName: symbol)
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(Color(white: 0.2))
         }

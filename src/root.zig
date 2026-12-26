@@ -2,7 +2,9 @@
 
 pub const profiles = @import("profiles.zig");
 pub const exposure = @import("exposure.zig");
+pub const look = @import("look.zig");
 pub const pipeline = @import("pipeline.zig");
+pub const jpeg = @import("jpeg.zig");
 pub const Pipeline = pipeline.Pipeline;
 
 test {

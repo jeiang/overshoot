@@ -8,15 +8,28 @@ struct Camera: Hashable {
     static let all = (0..<overshoot_camera_count()).map(Camera.init)
 
     var info: overshoot_camera_info { overshoot_camera_info_get(rawValue) }
-    var hasDateStamp: Bool { info.has_date_stamp != 0 }
-    var zoomRatio: Float { info.focal_length_35mm_tele / info.focal_length_35mm_wide }
-    var make: String { String(cString: info.make) }
-    var model: String { String(cString: info.model) }
+    /// The style of the date that the camera can print into its photos.
+    var stamp: DateStamp? {
+        switch info.stamp {
+        case 1: .canon
+        case 2: .nikon
+        default: nil
+        }
+    }
+    var hasFlash: Bool { info.has_flash != 0 }
+    var hasMovies: Bool { info.movie_frames_per_second != 0 }
+    var zoomRatio: Float { info.zoom_ratio }
     var name: String { String(cString: info.name) }
     var badge: String { String(cString: info.badge) }
     var cliName: String { String(cString: info.cli_name) }
 
-    var next: Camera { Self.all[(Int(rawValue) + 1) % Self.all.count] }
+    /// The menu's sections, each from the oldest camera to the newest.
+    static let sections: [(title: String, cameras: [Camera])] = ["Compact cameras", "Phones", "Large sensors"].enumerated().map { kind, title in
+        (title, all.filter { $0.info.kind == kind }.sorted { $0.info.year < $1.info.year })
+    }
+
+    /// The magnification the lens really reaches: most zooms rest only at fixed positions.
+    func zoomRatio(at zoom: Float) -> Float { overshoot_camera_zoom_ratio(rawValue, zoom) }
 }
 
 extension overshoot_frame {
@@ -30,7 +43,8 @@ extension overshoot_frame {
         flashFired: Bool,
         focalLength35mm: Float,
         temperature: Float,
-        seed: UInt32
+        seed: UInt32,
+        movie: Bool
     ) {
         let exposure = [exposureTime, iso, aperture].map { $0 ?? 0 }
         let known = exposure.allSatisfy { $0.isFinite && $0 > 0 }
@@ -45,43 +59,18 @@ extension overshoot_frame {
             // 26 mm is the main camera of the iPhone 16.
             focal_length_35mm_capture: focalLength35mm.isFinite && focalLength35mm > 0 ? focalLength35mm : 26,
             temperature_k: temperature.isFinite ? max(0, temperature) : 0,
-            seed: seed
+            seed: seed,
+            movie: movie ? 1 : 0
         )
     }
 }
 
-/// The live viewfinder pipeline: 480x640 portrait output, created once at app start.
-final class PreviewPipeline {
-    static let width: UInt32 = 480
-    static let height: UInt32 = 640
-
-    let queue = DispatchQueue(label: "co.aidanpinard.overshoot.preview")
-    private let pipeline: OpaquePointer
-
-    init() {
-        guard let pipeline = overshoot_preview_create(Self.width, Self.height, 2) else {
-            // 3 MB failing means the device cannot run the app at all.
-            fatalError("overshoot_preview_create failed")
-        }
-        self.pipeline = pipeline
-    }
-
-    deinit { overshoot_pipeline_destroy(pipeline) }
-
-    /// Call on `queue` only. The result's pixels are valid until the next call.
-    func process(_ source: inout overshoot_source_bgra8, _ frame: inout overshoot_frame) -> overshoot_result {
-        dispatchPrecondition(condition: .onQueue(queue))
-        var result = overshoot_result()
-        overshoot_preview_process(pipeline, &source, &frame, &result)
-        return result
-    }
-}
-
-/// The full-resolution pipeline (about 450 MB). Created at the first capture and released when
-/// the app goes to the background or iOS runs low on memory.
+/// The full-resolution pipeline (about 450 MB). Created for a photo, kept for the next one of a
+/// burst, and released after 30 idle seconds, in the background or when iOS runs low on memory.
 final class StillPipeline {
     static let queue = DispatchQueue(label: "co.aidanpinard.overshoot.still")
     private static var shared: StillPipeline?
+    private static var idleRelease: DispatchWorkItem?
 
     static let stagingWidthMax = 4032
     static let stagingHeightMax = 3024
@@ -95,6 +84,10 @@ final class StillPipeline {
     /// Call on `queue` only. Returns nil when the memory is not available.
     static func acquire() -> StillPipeline? {
         dispatchPrecondition(condition: .onQueue(queue))
+        idleRelease?.cancel()
+        let release = DispatchWorkItem { shared = nil }
+        idleRelease = release
+        queue.asyncAfter(deadline: .now() + 30, execute: release)
         if let shared { return shared }
         guard let pipeline = overshoot_still_create(5) else { return nil }
         shared = StillPipeline(pipeline: pipeline)
@@ -115,5 +108,25 @@ final class StillPipeline {
         var result = overshoot_result()
         overshoot_still_process(pipeline, UInt32(width), UInt32(height), &frame, &result)
         return result
+    }
+
+    /// The last photo, with what was drawn on it, as the file its camera would write.
+    func encode(orientation: Int, date: Date, flash: FlashMode) -> Data? {
+        dispatchPrecondition(condition: .onQueue(Self.queue))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        let mode: UInt32 = switch flash {
+        case .auto: 0
+        case .on: 1
+        case .off: 2
+        }
+        return formatter.string(from: date).withCString { timestamp in
+            var photo = overshoot_photo(orientation: UInt32(orientation), timestamp: timestamp, flash_mode: mode)
+            var bytes: UnsafePointer<UInt8>?
+            let count = overshoot_still_encode(pipeline, &photo, &bytes)
+            guard count > 0, let bytes else { return nil }
+            return Data(bytes: bytes, count: Int(count))
+        }
     }
 }

@@ -43,6 +43,8 @@ struct CaptureSettings {
     var dateStamp: DateStampMode = .date
     var clockOffsetSeconds: Double = 0
     var facebookCopy = false
+    /// The shutter takes movies, and the viewfinder shows their picture.
+    var movies = false
 
     var cameraClockDate: Date { Date().addingTimeInterval(clockOffsetSeconds) }
 }
@@ -57,21 +59,39 @@ final class CameraModel {
             Self.defaults.set(Int(camera.rawValue), forKey: "camera")
             if camera != oldValue { zoom = 0 }
             publishSettings()
+            if takesMovies { takesMovies = camera.hasMovies }
         }
     }
+    /// The shutter starts and stops a movie instead of taking photos.
+    var takesMovies = false {
+        didSet {
+            publishSettings()
+            capture.prepareForMovies()
+        }
+    }
+    /// When the running movie began.
+    private(set) var movieStart: Date?
+    /// Without the microphone movies have no sound.
+    var hasMicrophone = true
     var zoom: Float = 0 {
         didSet {
-            zoomBarVisibleUntil = Date().addingTimeInterval(1.5)
+            lightZoomBar()
             publishSettings()
         }
     }
     var flash: FlashMode = .auto { didSet { publishSettings() } }
+    /// Off for a camera without a date stamp.
     var dateStamp: DateStampMode {
-        didSet {
-            Self.defaults.set(dateStamp.rawValue, forKey: "dateStamp")
+        get { dateStamps[camera.info.stamp] ?? .off }
+        set {
+            dateStamps[camera.info.stamp] = newValue
+            Self.defaults.set(newValue.rawValue, forKey: Self.dateStampKeys[camera.info.stamp]!)
             publishSettings()
         }
     }
+    /// The setting for each style of stamp. As on the cameras, Canon's starts on and Nikon's off.
+    private var dateStamps: [UInt32: DateStampMode]
+    private static let dateStampKeys: [UInt32: String] = [1: "dateStamp", 2: "dateStampNikon"]
     var clockOffsetSeconds: Double {
         didSet {
             Self.defaults.set(clockOffsetSeconds, forKey: "clockOffsetSeconds")
@@ -85,28 +105,45 @@ final class CameraModel {
         }
     }
     var session: SessionState = .starting
-    private(set) var shot: ShotState?
+    private(set) var shot: ShotState? {
+        didSet { capture.update(covered: shot != nil) }
+    }
     /// Grows with every saved photo; what shows the album or the free space refreshes on it.
     private(set) var photosSaved = 0
-    var previewImage: CGImage?
-    var zoomBarVisibleUntil = Date.distantPast
+    /// False until the camera's first frame is on screen.
+    var hasLivePicture = false
+    /// The zoom bar lights up while zooming and dims 1.5 s later.
+    private(set) var zoomBarLit = false
     /// The newest photo in the Overshoot album, shown on the gallery key.
     var lastThumbnail: UIImage?
 
     @ObservationIgnored let capture = CaptureService()
     @ObservationIgnored private var reviewEnd: Task<Void, Never>?
+    @ObservationIgnored private var zoomBarDim: Task<Void, Never>?
 
     var cameraClockDate: Date { Date().addingTimeInterval(clockOffsetSeconds) }
 
     init() {
         let defaults = Self.defaults
         camera = Camera.all.first { Int($0.rawValue) == defaults.integer(forKey: "camera") } ?? Camera.all[0]
-        dateStamp = DateStampMode(rawValue: defaults.string(forKey: "dateStamp") ?? "") ?? .date
         clockOffsetSeconds = defaults.double(forKey: "clockOffsetSeconds")
         facebookCopy = defaults.bool(forKey: "facebookCopy")
+        dateStamps = [1: .date, 2: .off]
+        for (style, key) in Self.dateStampKeys {
+            if let mode = DateStampMode(rawValue: defaults.string(forKey: key) ?? "") { dateStamps[style] = mode }
+        }
         capture.model = self
         publishSettings()
         DispatchQueue.global(qos: .utility).async { CaptureDump.removeOldDumpsUnlessEnabled() }
+    }
+
+    private func lightZoomBar() {
+        zoomBarLit = true
+        zoomBarDim?.cancel()
+        zoomBarDim = Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { zoomBarLit = false }
+        }
     }
 
     private func publishSettings() {
@@ -116,16 +153,28 @@ final class CameraModel {
             flash: flash,
             dateStamp: dateStamp,
             clockOffsetSeconds: clockOffsetSeconds,
-            facebookCopy: facebookCopy
+            facebookCopy: facebookCopy,
+            movies: takesMovies && camera.hasMovies
         ))
     }
 
     var isCapturing: Bool { if case .capturing = shot { true } else { false } }
 
-    /// Takes a photo. A review on screen gives way to it, as on a real compact.
+    /// Takes a photo, or starts or stops a movie. A review on screen gives way to it, as on a real
+    /// compact.
     func shutter() {
         guard case .live = session, !isCapturing else { return }
         reviewEnd?.cancel()
+        if takesMovies {
+            shot = nil
+            if movieStart == nil {
+                movieStart = Date()
+                capture.startMovie()
+            } else {
+                stopMovie()
+            }
+            return
+        }
         shot = .capturing
         capture.capturePhoto()
     }
@@ -142,6 +191,17 @@ final class CameraModel {
             try? await Task.sleep(for: .seconds(2))
             if !Task.isCancelled { shot = nil }
         }
+    }
+
+    func stopMovie() {
+        guard movieStart != nil else { return }
+        movieStart = nil
+        capture.stopMovie()
+    }
+
+    func movieSaved() {
+        photosSaved += 1
+        Task { await loadLastThumbnail() }
     }
 
     func dismissReview() {

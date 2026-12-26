@@ -12,7 +12,7 @@ struct Viewfinder: View {
             ZStack {
                 Color.black
                 content(size: geometry.size)
-                if showsLivePicture {
+                if showsLivePicture, model.movieStart == nil {
                     AFFrame(locked: model.isCapturing)
                 }
                 if model.isCapturing {
@@ -24,10 +24,14 @@ struct Viewfinder: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .overlay(alignment: .trailing) {
-                if showsLivePicture, !model.isCapturing { ZoomBar(height: min(180, geometry.size.height * 0.6)) }
+                if showsLivePicture, !model.isCapturing, model.movieStart == nil { ZoomBar(height: min(180, geometry.size.height * 0.6)) }
+            }
+            .overlay(alignment: .topLeading) {
+                if showsLivePicture, model.takesMovies { MovieStatus(start: model.movieStart, hasSound: model.hasMicrophone) }
             }
             .contentShape(Rectangle())
-            .gesture(pinch)
+            // The compacts' lenses hold still during a movie.
+            .gesture(pinch, isEnabled: model.movieStart == nil)
             .onTapGesture { model.dismissReview() }
         }
         .clipped()
@@ -63,18 +67,14 @@ struct Viewfinder: View {
                 message(text)
                 SettingsButton()
             }
-        case (_, .starting) where model.previewImage == nil:
+        case (_, .starting) where !model.hasLivePicture:
             ProgressView().tint(Theme.orange)
         case (_, .starting), (_, .live):
-            if let image = model.previewImage {
-                let turned = previewRotation != .zero
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .interpolation(.low)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: turned ? size.height : size.width, height: turned ? size.width : size.height)
-                    .rotationEffect(previewRotation)
-            }
+            let turned = previewRotation != .zero
+            LivePictureView(layer: model.capture.livePicture.layer)
+                .frame(width: turned ? size.height : size.width, height: turned ? size.width : size.height)
+                .rotationEffect(previewRotation)
+                .accessibilityHidden(true)
         }
     }
 
@@ -84,6 +84,28 @@ struct Viewfinder: View {
             .foregroundStyle(.white)
             .multilineTextAlignment(.center)
             .padding(24)
+    }
+}
+
+/// The running movie's red dot and length, and whether it has sound.
+private struct MovieStatus: View {
+    let start: Date?
+    let hasSound: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let start {
+                Circle().fill(Theme.warning).frame(width: 12, height: 12)
+                Text(timerInterval: start...Date.distantFuture, countsDown: false).monospacedDigit()
+            } else {
+                Text("STBY")
+            }
+            if !hasSound { Image(systemName: "mic.slash.fill").accessibilityLabel("No sound. Allow the microphone in Settings.") }
+        }
+        .font(Theme.font(15))
+        .foregroundStyle(.white)
+        .shadow(color: .black, radius: 0, x: 1, y: 1)
+        .padding(12)
     }
 }
 
@@ -119,37 +141,34 @@ private struct ZoomBar: View {
     @State private var lastDelta: Float = 0
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.25)) { timeline in
-            let visible = timeline.date < model.zoomBarVisibleUntil
-            VStack(spacing: 6) {
-                Text("T")
-                ZStack(alignment: .bottom) {
-                    Capsule().fill(.black.opacity(0.45)).frame(width: 8)
-                    Capsule().stroke(.white.opacity(0.8), lineWidth: 1).frame(width: 8)
-                    Capsule().fill(Theme.highlight)
-                        .frame(width: 8, height: max(8, CGFloat(model.zoom) * height))
-                }
-                .frame(height: height)
-                Text("W")
-                Text(String(format: "%.1fx", powf(model.camera.zoomRatio, model.zoom)))
-                    .monospacedDigit()
+        let label = String(format: "%.1fx", model.camera.zoomRatio(at: model.zoom))
+        VStack(spacing: 6) {
+            Text("T")
+            ZStack(alignment: .bottom) {
+                Capsule().fill(.black.opacity(0.45)).frame(width: 8)
+                Capsule().stroke(.white.opacity(0.8), lineWidth: 1).frame(width: 8)
+                Capsule().fill(Theme.highlight)
+                    .frame(width: 8, height: max(8, CGFloat(model.zoom) * height))
             }
-            .font(Theme.font(12))
-            .foregroundStyle(.white)
-            .shadow(color: .black, radius: 0, x: 1, y: 1)
-            .opacity(visible ? 1 : 0.35)
-            .animation(.easeOut(duration: 0.2), value: visible)
-            .padding(.horizontal, 12)
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(drag)
-            .accessibilityElement()
-            .accessibilityLabel("Zoom")
-            .accessibilityValue(String(format: "%.1f times", powf(model.camera.zoomRatio, model.zoom)))
-            .accessibilityAdjustableAction { direction in
-                let step: Float = direction == .increment ? 0.1 : -0.1
-                model.zoom = min(1, max(0, model.zoom + step))
-            }
+            .frame(height: height)
+            Text("W")
+            Text(label).monospacedDigit()
+        }
+        .font(Theme.font(12))
+        .foregroundStyle(.white)
+        .shadow(color: .black, radius: 0, x: 1, y: 1)
+        .opacity(model.zoomBarLit ? 1 : 0.35)
+        .animation(.easeOut(duration: 0.2), value: model.zoomBarLit)
+        .padding(.horizontal, 12)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .gesture(drag)
+        .accessibilityElement()
+        .accessibilityLabel("Zoom")
+        .accessibilityValue(label)
+        .accessibilityAdjustableAction { direction in
+            let step: Float = direction == .increment ? 0.1 : -0.1
+            model.zoom = min(1, max(0, model.zoom + step))
         }
     }
 

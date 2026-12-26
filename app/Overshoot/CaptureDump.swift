@@ -1,21 +1,37 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Metal
 import OvershootCore
 import UniformTypeIdentifiers
 import os
 
 /// Development aid, on only when the app is launched with `-dumpcapture`. Each capture writes to
 /// the app's Documents: the linear staging input (`.f16`), the `overshoot-cli render` arguments
-/// that reproduce it (`.args`), the saved JPEG and the last viewfinder frame (`-preview.png`).
+/// that reproduce it (`.args`), the saved JPEG, the camera's last live frame (`-live.png`) and the
+/// viewfinder picture made from it (`-preview.png`).
 /// Pull them with `xcrun devicectl device copy from --domain-type appDataContainer`.
 enum CaptureDump {
     static let isEnabled = ProcessInfo.processInfo.arguments.contains("-dumpcapture")
-    private static let lastPreview = OSAllocatedUnfairLock<CGImage?>(initialState: nil)
+    private static let lastPictures = OSAllocatedUnfairLock<[String: CGImage]>(initialState: [:])
 
-    static func record(preview: CGImage) {
-        guard isEnabled else { return }
-        lastPreview.withLock { $0 = preview }
+    static func record(live: MTLTexture, preview: MTLTexture) {
+        let bgra = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let pictures = [
+            "live": image(of: live, layout: bgra),
+            "preview": image(of: preview, layout: CGImageAlphaInfo.noneSkipLast.rawValue),
+        ].compactMapValues(\.self)
+        lastPictures.withLock { $0 = pictures }
+    }
+
+    private static func image(of texture: MTLTexture, layout: UInt32) -> CGImage? {
+        guard let context = CGContext(
+            data: nil, width: texture.width, height: texture.height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: layout
+        ), let data = context.data else { return nil }
+        let region = MTLRegionMake2D(0, 0, texture.width, texture.height)
+        texture.getBytes(data, bytesPerRow: context.bytesPerRow, from: region, mipmapLevel: 0)
+        return context.makeImage()
     }
 
     private static var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
@@ -45,11 +61,11 @@ enum CaptureDump {
         do {
             try Data(bytes: staging, count: width * height * 8).write(to: documents.appendingPathComponent("\(name).f16"))
             try arguments.joined(separator: " ").write(to: documents.appendingPathComponent("\(name).args"), atomically: true, encoding: .utf8)
-            if let preview = lastPreview.withLock({ $0 }),
-               let destination = CGImageDestinationCreateWithURL(
-                   documents.appendingPathComponent("\(name)-preview.png") as CFURL, UTType.png.identifier as CFString, 1, nil
-               ) {
-                CGImageDestinationAddImage(destination, preview, nil)
+            for (kind, picture) in lastPictures.withLock({ $0 }) {
+                guard let destination = CGImageDestinationCreateWithURL(
+                    documents.appendingPathComponent("\(name)-\(kind).png") as CFURL, UTType.png.identifier as CFString, 1, nil
+                ) else { continue }
+                CGImageDestinationAddImage(destination, picture, nil)
                 CGImageDestinationFinalize(destination)
             }
         } catch {
